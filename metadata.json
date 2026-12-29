@@ -1,0 +1,6 @@
+{
+  "name": "Atelier Agent",
+  "description": "Autonomous AI agent studio for research, documents, spreadsheets, slides, web apps, scripts, 3D scenes, audio, and code-rendered images and videos — compatible with your own model endpoint.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
