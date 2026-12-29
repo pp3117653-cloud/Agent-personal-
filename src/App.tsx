@@ -42,6 +42,9 @@ import {
   Sparkles,
   Globe,
   Box,
+  Search,
+  LayoutGrid,
+  Boxes,
 } from 'lucide-react';
 import type {
   AgentIdentityProfile,
@@ -63,7 +66,7 @@ import type {
   TraceRecord,
 } from './types/agent';
 import { SEED_TASKS } from './data/seedTasks';
-import { ArtifactPanel, getArtifactIcon, getArtifactTypeLabel } from './components/ArtifactPanel';
+import { getArtifactIcon, getArtifactTypeLabel } from './components/ArtifactPanel';
 import { ModelConnectorModal } from './components/ModelConnectorModal';
 import { CapabilitiesView } from './components/CapabilitiesView';
 import { LibraryView } from './components/LibraryView';
@@ -76,7 +79,38 @@ import { SwarmStudioView } from './components/SwarmStudioView';
 import { SandboxStudioView } from './components/SandboxStudioView';
 import { AgentBrowserView } from './components/AgentBrowserView';
 import { ScultaStudioView } from './components/ScultaStudioView';
+import { CommandPaletteModal, type CommandNavTarget } from './components/CommandPaletteModal';
+import { AtelierHubView, type HubTargetView } from './components/AtelierHubView';
+import { SettingsRoomView, type SettingsTab } from './components/SettingsRoomView';
+import { ChatWorkbenchPane } from './components/ChatWorkbenchPane';
+import { AtelierSuiteView } from './components/AtelierSuiteView';
 import { ToolActionCard } from './components/ToolActionCard';
+import {
+  loadSuiteState,
+  saveSuiteState,
+  type SuiteStateData,
+} from './utils/suiteStorage';
+import {
+  CHAT_TOOLS,
+  SLASH_COMMANDS,
+  mergeToolOverrides,
+  parseLeadingSlashCommands,
+  type ChatToolId,
+  type ChatWorkbenchTab,
+  type SlashCommandItem,
+} from './utils/chatTools';
+import {
+  BROWSER_BOOKMARKS_KEY,
+  SCULTA_SAVED_MODELS_KEY,
+  type ScultaSavedModel,
+} from './data/scultaAssemblies';
+import {
+  buildWorkspaceBackup,
+  parseWorkspaceBackupJson,
+  triggerJsonDownload,
+  type BrowserBookmark,
+} from './utils/workspaceBackup';
+import type { AgentPageSnapshot } from './utils/agentBrowser';
 import {
   buildPairedAppsPromptSection,
   parseToolActions,
@@ -132,7 +166,22 @@ import {
   inspectUserInput,
 } from './utils/safetyGuard';
 
-type NavView = 'workspace' | 'browser' | 'sculta' | 'swarm' | 'sandbox' | 'design' | 'extensions' | 'library' | 'capabilities' | 'memory' | 'system';
+type StudioView = 'suite' | 'browser' | 'sculta' | 'swarm' | 'sandbox' | 'design' | 'library';
+type NavView = 'hub' | 'workspace' | StudioView | 'extensions' | 'settings';
+
+const STUDIO_NAV_ITEMS: Array<{
+  id: StudioView;
+  label: string;
+  icon: typeof Globe;
+}> = [
+  { id: 'suite', label: 'All 200 Suite', icon: LayoutGrid },
+  { id: 'browser', label: 'Agent Browser', icon: Globe },
+  { id: 'sculta', label: 'Sculta 3D', icon: Box },
+  { id: 'swarm', label: 'Agent Swarm', icon: Layers },
+  { id: 'sandbox', label: 'Code Sandbox', icon: TerminalSquare },
+  { id: 'design', label: 'Design Studio', icon: Palette },
+  { id: 'library', label: 'Deliverables', icon: FolderOpen },
+];
 
 const STORAGE_TASKS_KEY = 'atelier_agent_tasks_v1';
 const STORAGE_MODEL_KEY = 'atelier_agent_model_cfg_v1';
@@ -229,7 +278,18 @@ export default function App() {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(
     () => loadInitialTasks()[0]?.artifacts[0]?.id ?? null
   );
-  const [view, setView] = useState<NavView>('workspace');
+  const [view, setView] = useState<NavView>('hub');
+  const [lastStudioView, setLastStudioView] = useState<StudioView>('sculta');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
+  const [taskSearch, setTaskSearch] = useState('');
+  const [pendingHubPrompt, setPendingHubPrompt] = useState<string | null>(null);
+  const [selectedChatTools, setSelectedChatTools] = useState<ChatToolId[]>([]);
+  const [chatBrowserUrl, setChatBrowserUrl] = useState('');
+  const [workbenchTab, setWorkbenchTab] = useState<ChatWorkbenchTab>('files');
+  const [workbenchExpanded, setWorkbenchExpanded] = useState(false);
+  const [slashMenuIndex, setSlashMenuIndex] = useState(0);
+  const [slashMenuDismissed, setSlashMenuDismissed] = useState(false);
+  const [suiteState, setSuiteState] = useState<SuiteStateData>(() => loadSuiteState());
   const [modelConfig, setModelConfig] = useState<ModelConfig>(loadInitialModelConfig);
   const [memoryAuthToken, setMemoryAuthToken] = useState('');
   const [connectorOpen, setConnectorOpen] = useState(false);
@@ -383,6 +443,211 @@ export default function App() {
   });
   const [localBridgeConnected, setLocalBridgeConnected] = useState(false);
   const [localBridgeUser, setLocalBridgeUser] = useState<string | null>(null);
+
+  // Sculta saved models, browser bookmarks, studio deep-links, Command Palette & JSON backup
+  const [savedScultaModels, setSavedScultaModels] = useState<ScultaSavedModel[]>(() => {
+    try {
+      const raw = localStorage.getItem(SCULTA_SAVED_MODELS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as ScultaSavedModel[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [browserBookmarks, setBrowserBookmarks] = useState<BrowserBookmark[]>(() => {
+    try {
+      const raw = localStorage.getItem(BROWSER_BOOKMARKS_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as BrowserBookmark[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [scultaDeepLink, setScultaDeepLink] = useState<{
+    code: string;
+    scene: boolean;
+    nonce: number;
+  } | null>(null);
+  const [browserDeepLink, setBrowserDeepLink] = useState<{
+    url: string;
+    nonce: number;
+  } | null>(null);
+  const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  const [backupNotice, setBackupNotice] = useState<{
+    tone: 'ok' | 'err';
+    text: string;
+  } | null>(null);
+  const backupFileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SCULTA_SAVED_MODELS_KEY, JSON.stringify(savedScultaModels));
+    } catch {
+      // storage quota ignored
+    }
+  }, [savedScultaModels]);
+
+  useEffect(() => {
+    saveSuiteState(suiteState);
+  }, [suiteState]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BROWSER_BOOKMARKS_KEY, JSON.stringify(browserBookmarks));
+    } catch {
+      // storage quota ignored
+    }
+  }, [browserBookmarks]);
+
+  useEffect(() => {
+    const onGlobalKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCommandPaletteOpen((open) => !open);
+      }
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
+
+  useEffect(() => {
+    if (!backupNotice) return;
+    const timer = window.setTimeout(() => setBackupNotice(null), 5500);
+    return () => window.clearTimeout(timer);
+  }, [backupNotice]);
+
+  const handleSaveScultaModel = useCallback(
+    (model: { name: string; code: string; scene: boolean }) => {
+      const trimmedName = model.name.trim() || 'Untitled Model';
+      setSavedScultaModels((prev) => [
+        {
+          id: `sculta-saved-${Date.now()}`,
+          name: trimmedName.slice(0, 64),
+          code: model.code,
+          scene: model.scene,
+          savedAt: new Date().toISOString(),
+        },
+        ...prev,
+      ]);
+    },
+    []
+  );
+
+  const handleDeleteScultaModel = useCallback((id: string) => {
+    setSavedScultaModels((prev) => prev.filter((m) => m.id !== id));
+  }, []);
+
+  const handleToggleBrowserBookmark = useCallback((entry: { title: string; url: string }) => {
+    setBrowserBookmarks((prev) => {
+      const exists = prev.some((b) => b.url === entry.url);
+      if (exists) {
+        return prev.filter((b) => b.url !== entry.url);
+      }
+      return [
+        {
+          id: `bm-${Date.now()}`,
+          title: (entry.title || entry.url).slice(0, 96),
+          url: entry.url,
+          savedAt: new Date().toISOString(),
+        },
+        ...prev,
+      ];
+    });
+  }, []);
+
+  const handleOpenScultaInStudio = useCallback(
+    (code: string, scene: boolean) => {
+      setScultaDeepLink({ code, scene, nonce: Date.now() });
+      if (view === 'workspace') {
+        setWorkbenchTab('sculta');
+        setMobilePreviewOpen(true);
+      } else {
+        setLastStudioView('sculta');
+        setView('sculta');
+      }
+      setMobileSidebarOpen(false);
+    },
+    [view]
+  );
+
+  const handleOpenUrlInBrowser = useCallback(
+    (url: string) => {
+      setBrowserDeepLink({ url, nonce: Date.now() });
+      if (view === 'workspace') {
+        setWorkbenchTab('browser');
+        setMobilePreviewOpen(true);
+      } else {
+        setLastStudioView('browser');
+        setView('browser');
+      }
+      setMobileSidebarOpen(false);
+    },
+    [view]
+  );
+
+  const toggleChatTool = useCallback((toolId: ChatToolId) => {
+    setSelectedChatTools((prev) =>
+      prev.includes(toolId) ? prev.filter((id) => id !== toolId) : [...prev, toolId]
+    );
+  }, []);
+
+  const openWorkbenchInChat = useCallback((tab: ChatWorkbenchTab, optSettingsTab?: SettingsTab) => {
+    setWorkbenchTab(tab);
+    if (optSettingsTab) setSettingsTab(optSettingsTab);
+    setMobilePreviewOpen(true);
+  }, []);
+
+  const handleExportBackup = useCallback(() => {
+    const payload = buildWorkspaceBackup({
+      tasks,
+      memoryNotes,
+      reminders,
+      identity,
+      skills,
+      customScultaModels: savedScultaModels,
+      browserBookmarks,
+    });
+    const filename = triggerJsonDownload(payload);
+    setBackupNotice({
+      tone: 'ok',
+      text: `Exported ${filename} (keys excluded).`,
+    });
+  }, [tasks, memoryNotes, reminders, identity, skills, savedScultaModels, browserBookmarks]);
+
+  const handleTriggerImportBackup = useCallback(() => {
+    backupFileInputRef.current?.click();
+  }, []);
+
+  const handleImportBackupFile = useCallback(
+    async (e: React.ChangeEvent<HTMLInputElement>) => {
+      const file = e.target.files?.[0];
+      e.target.value = '';
+      if (!file) return;
+      try {
+        const text = await file.text();
+        const result = parseWorkspaceBackupJson(text);
+        if (!result.ok) {
+          setBackupNotice({ tone: 'err', text: result.error });
+          return;
+        }
+        const { payload } = result;
+        setTasks(payload.tasks);
+        setActiveTaskId(payload.tasks[0]?.id ?? null);
+        setMemoryNotes(payload.memoryNotes);
+        setReminders(payload.reminders);
+        if (payload.identity) setIdentity(payload.identity);
+        if (payload.skills) setSkills(payload.skills);
+        if (payload.customScultaModels) setSavedScultaModels(payload.customScultaModels);
+        if (payload.browserBookmarks) setBrowserBookmarks(payload.browserBookmarks);
+        setBackupNotice({ tone: 'ok', text: `Restored ${result.summary}.` });
+      } catch {
+        setBackupNotice({ tone: 'err', text: 'Could not read that backup file.' });
+      }
+    },
+    []
+  );
 
   // Google Workspace direct 1-click OAuth state (token held strictly in memory)
   const [googleCheckingAuth, setGoogleCheckingAuth] = useState(true);
@@ -613,6 +878,41 @@ export default function App() {
     [autoRouteEnabled, prompt, skills, googleAccessToken, pairedProviders, localBridgeConnected, attachments.length]
   );
 
+  const activeSlashMatch = useMemo(
+    () =>
+      prompt.match(
+        /^(?:\/(?:[a-z0-9-]+)(?:\s+(?:https?:\/\/\S+|[a-z0-9.-]+\.[a-z]{2,}\S*))?\s+)*(\/[a-z0-9-]*)$/i
+      ),
+    [prompt]
+  );
+
+  const allSlashCommands = useMemo<SlashCommandItem[]>(() => {
+    const customMacroItems: SlashCommandItem[] = suiteState.macros.map((m) => ({
+      command: m.command,
+      label: m.label,
+      description: m.prompt,
+      kind: 'action',
+    }));
+    return [...SLASH_COMMANDS, ...customMacroItems];
+  }, [suiteState.macros]);
+
+  const matchingSlashCommands = useMemo<SlashCommandItem[]>(() => {
+    if (slashMenuDismissed || !activeSlashMatch) return [];
+    const token = activeSlashMatch[1].toLowerCase();
+    return allSlashCommands.filter(
+      (cmd) =>
+        cmd.command.startsWith(token) ||
+        cmd.label.toLowerCase().includes(token.slice(1))
+    );
+  }, [activeSlashMatch, slashMenuDismissed, allSlashCommands]);
+
+  const liveMergedTools = useMemo(() => {
+    const slashParsed = parseLeadingSlashCommands(prompt);
+    const combined = Array.from(new Set([...selectedChatTools, ...slashParsed.tools]));
+    if (combined.length === 0 && !liveAutoRoute?.hasMatches) return null;
+    return mergeToolOverrides(liveAutoRoute, combined, slashParsed.extractedUrl || chatBrowserUrl);
+  }, [prompt, selectedChatTools, liveAutoRoute, chatBrowserUrl]);
+
   const activeTask = useMemo(
     () => tasks.find((t) => t.id === activeTaskId) ?? null,
     [tasks, activeTaskId]
@@ -629,6 +929,81 @@ export default function App() {
       : modelConfig.mode === 'custom-direct'
         ? modelConfig.modelName || 'Local Model'
         : modelConfig.modelName || 'Hosted Model';
+
+  const isStudioView =
+    view === 'suite' ||
+    view === 'browser' ||
+    view === 'sculta' ||
+    view === 'swarm' ||
+    view === 'sandbox' ||
+    view === 'design' ||
+    view === 'library';
+
+  const filteredTasks = useMemo(() => {
+    const q = taskSearch.trim().toLowerCase();
+    if (!q) return tasks;
+    return tasks.filter(
+      (t) =>
+        t.title.toLowerCase().includes(q) || t.category.toLowerCase().includes(q)
+    );
+  }, [tasks, taskSearch]);
+
+  const connectedExtensionsCount =
+    pairedProviders.filter((p) => p.connected).length +
+    (localBridgeConnected ? 1 : 0) +
+    (googleAccessToken ? 1 : 0);
+
+  const navigateToRoom = useCallback((target: HubTargetView | CommandNavTarget) => {
+    setMobileSidebarOpen(false);
+    if (
+      target === 'suite' ||
+      target === 'browser' ||
+      target === 'sculta' ||
+      target === 'swarm' ||
+      target === 'sandbox' ||
+      target === 'design' ||
+      target === 'library'
+    ) {
+      setLastStudioView(target);
+      setView(target);
+      return;
+    }
+    if (target === 'memory') {
+      setSettingsTab('memory');
+      setView('settings');
+      return;
+    }
+    if (target === 'system') {
+      setSettingsTab('safety');
+      setView('settings');
+      return;
+    }
+    if (target === 'backup') {
+      setSettingsTab('backup');
+      setView('settings');
+      return;
+    }
+    if (target === 'capabilities') {
+      setSettingsTab('guide');
+      setView('settings');
+      return;
+    }
+    setView(target);
+  }, []);
+
+  const handleQuickPromptFromHub = useCallback((promptText: string) => {
+    setActiveTaskId(null);
+    setSelectedArtifactId(null);
+    setView('workspace');
+    setPendingHubPrompt(promptText);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingHubPrompt || view !== 'workspace') return;
+    const textToRun = pendingHubPrompt;
+    setPendingHubPrompt(null);
+    setPrompt(textToRun);
+  }, [pendingHubPrompt, view]);
 
   const handleNewTask = () => {
     setActiveTaskId(null);
@@ -1119,8 +1494,13 @@ export default function App() {
   };
 
   const runAgent = async (overridePrompt?: string, bypassApproval = false) => {
-    const text = (overridePrompt ?? prompt).trim();
-    if (!text || submitting) return;
+    const rawText = (overridePrompt ?? prompt).trim();
+    if (!rawText || submitting) return;
+    const slashParsed = parseLeadingSlashCommands(rawText);
+    const text = slashParsed.cleanedPrompt;
+    const effectiveSelectedTools = Array.from(
+      new Set<ChatToolId>([...selectedChatTools, ...slashParsed.tools])
+    );
 
     // Stop immediately if this task already tripped the >3 consecutive failures circuit breaker.
     const currentTaskKey = activeTaskId ?? 'new-task';
@@ -1214,12 +1594,17 @@ export default function App() {
           attachmentCount: attachments.length,
         })
       : null;
+    const mergedTools = mergeToolOverrides(
+      autoPlan,
+      effectiveSelectedTools,
+      slashParsed.extractedUrl || chatBrowserUrl
+    );
     const fullUserContent = `${upgradedCommand}${attachmentContext}`;
 
     const userMsg: AgentMessage = {
       id: `msg-u-${Date.now()}`,
       role: 'user',
-      content: text,
+      content: rawText,
       sentPrompt: effectiveLevel !== 'off' && upgradedCommand !== text ? upgradedCommand : undefined,
       perfectionistLevel: effectiveLevel,
       createdAt: now,
@@ -1228,15 +1613,19 @@ export default function App() {
 
     const assistantMsgId = `msg-a-${Date.now() + 1}`;
     const roleLabel = ROLE_POLICIES[role].title;
+    const activeSummary = mergedTools.activeToolLabels.length
+      ? mergedTools.activeToolLabels.join(' + ')
+      : autoPlan?.hasMatches
+        ? autoPlan.summary
+        : '';
     const liveSteps: ExecutionStep[] = [
       {
         id: `${assistantMsgId}-s1`,
-        label:
-          autoPlan?.hasMatches
-            ? `Auto-selected: ${autoPlan.summary}`
-            : effectiveLevel === 'off'
-              ? `Assigned ${roleLabel} role & checked safety`
-              : `Upgraded command (${effectiveLevel} · ${enhancement.domainLabel}) & assigned ${roleLabel}`,
+        label: activeSummary
+          ? `Running together: ${activeSummary}`
+          : effectiveLevel === 'off'
+            ? `Assigned ${roleLabel} role & checked safety`
+            : `Upgraded command (${effectiveLevel} · ${enhancement.domainLabel}) & assigned ${roleLabel}`,
         status: 'running',
       },
       { id: `${assistantMsgId}-s2`, label: `Generating response via ${engineLabel}`, status: 'pending' },
@@ -1336,9 +1725,54 @@ export default function App() {
         )
       );
 
-      // Auto-fetch safe read-only live APIs/connectors when the Auto-Router detects a match
+      // Auto-fetch safe read-only live APIs/connectors, Agent Browser page snapshots, and Sculta spec
       let autoFetchedContext = '';
       const executedApiLabels: string[] = [];
+      let autoBrowserSnapshot: AgentMessage['autoBrowserSnapshot'] = undefined;
+      let scultaSpecInstruction = '';
+      const contextBlocks: string[] = [];
+
+      if (mergedTools.browserUrl) {
+        try {
+          const br = await fetch('/api/browser/fetch', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({ url: mergedTools.browserUrl }),
+          });
+          const data = (await br.json()) as {
+            ok?: boolean;
+            snapshot?: AgentPageSnapshot;
+          };
+          if (br.ok && data.ok && data.snapshot) {
+            const snap = data.snapshot;
+            autoBrowserSnapshot = {
+              url: snap.finalUrl,
+              title: snap.title,
+              estimatedTokens: snap.estimatedTokens,
+              tokenSavingsPct: snap.tokenSavingsPct,
+              elementCount: snap.elements.length,
+              injectionCount: snap.injectionSignals.length,
+            };
+            executedApiLabels.push('Agent Browser');
+            const linkPreview = snap.elements
+              .slice(0, 12)
+              .map((el) => `[ref=${el.ref}] ${el.label} (${el.href || el.role})`)
+              .join('\n');
+            contextBlocks.push(
+              fenceUntrustedData(
+                `agent-browser:${snap.finalUrl}`,
+                `Title: ${snap.title}\n\n${snap.markdown.slice(0, 4800)}${
+                  linkPreview ? `\n\nInteractive Elements:\n${linkPreview}` : ''
+                }`
+              )
+            );
+          }
+        } catch {
+          // Non-fatal: continue gracefully if the remote site fails to load.
+        }
+      }
+
       if (autoPlan && autoPlan.apiCalls.length > 0) {
         const fetchedResults = await Promise.allSettled(
           autoPlan.apiCalls.map(async (call) => {
@@ -1374,16 +1808,34 @@ export default function App() {
             };
           })
         );
-        const blocks: string[] = [];
         for (const item of fetchedResults) {
           if (item.status === 'fulfilled' && item.value) {
             executedApiLabels.push(item.value.label);
-            blocks.push(fenceUntrustedData(`live-api:${item.value.label}`, item.value.content));
+            contextBlocks.push(fenceUntrustedData(`live-api:${item.value.label}`, item.value.content));
           }
         }
-        if (blocks.length > 0) {
-          autoFetchedContext = `\n\n${blocks.join('\n\n')}`;
+      }
+
+      if (mergedTools.shouldRunSculta) {
+        try {
+          const sr = await fetch('/api/sculta/spec', { signal: controller.signal });
+          const sdata = (await sr.json()) as { ok?: boolean; spec?: string };
+          const specSnippet = sdata.ok && sdata.spec ? sdata.spec.slice(0, 3800) : '';
+          scultaSpecInstruction =
+            `\n\nSCULTA 3D ENGINE (PURE-RUST WASM CAD) IS ACTIVE RIGHT IN CHAT:\n` +
+            `- Include exactly ONE fenced code block labeled \`\`\`sculta containing a complete, watertight Sculta-Pipe script.\n` +
+            `- Always start with \`units("mm")\` and assign materials via \`| mat("name", color=(r,g,b), metallic=..., roughness=...)\`.\n` +
+            `- Ensure mating parts overlap slightly (1-3mm) if unioned with \`add(...)\`, or assign separate named variables for a multi-part assembly.\n` +
+            `- Keep your explanation crisp (2-4 short bullets about dimensions, features, and material choices). The app will compile and render the studio 3D quad preview automatically.` +
+            (specSnippet ? `\n\nSculta-Pipe Reference Excerpt:\n${specSnippet}` : '');
+        } catch {
+          scultaSpecInstruction =
+            `\n\nSCULTA 3D ENGINE IS ACTIVE: Include exactly ONE fenced \`\`\`sculta code block starting with \`units("mm")\` describing a valid watertight 3D part or assembly using box/cyl/pipe/gear/cut/add/bevel/mat so the app can compile and render it immediately.`;
         }
+      }
+
+      if (contextBlocks.length > 0) {
+        autoFetchedContext = `\n\n${contextBlocks.join('\n\n')}`;
       }
 
       const finalRequestMessages = autoFetchedContext
@@ -1414,15 +1866,21 @@ export default function App() {
         googleUserEmail
       );
       const roleSection = `\n\nACTIVE SPECIALIST ROLE: ${ROLE_POLICIES[role].title} — Allowed permissions: ${ROLE_POLICIES[role].allowedPermissions.join(', ')}.`;
-      const systemPrompt = `${basePrompt}${roleSection}${skillsSection}${autoSkillsSection}${directAppsSection}${pairedAppsSection}${googleSection}${memorySection}`;
+      const sandboxHint = mergedTools.shouldIncludeSandboxHint
+        ? '\n\nCODE SANDBOX ACTIVE: Provide a clean, runnable JavaScript or Python solution inside a single fenced code block (```js or ```python) with clear inputs and printed output so the user can run it right inside the Code pane.'
+        : '';
+      const designHint = mergedTools.shouldIncludeDesignHint
+        ? '\n\nDESIGN STUDIO ACTIVE: Include a ready-to-render visual deliverable (clean ```svg graphic, ```html interactive preview, or ```canvas motion reel) alongside your concise summary.'
+        : '';
+      const systemPrompt = `${basePrompt}${roleSection}${skillsSection}${autoSkillsSection}${scultaSpecInstruction}${sandboxHint}${designHint}${directAppsSection}${pairedAppsSection}${googleSection}${memorySection}`;
 
-      // Automatically deploy a right-sized multi-agent team when the task benefits from parallel specialists
+      // Automatically deploy a right-sized multi-agent team when the task benefits from parallel specialists (or user toggled Swarm)
       let autoSwarmReports: Array<{ id: string; role: string; division: string; output: string }> | undefined;
       let synthesisUserPrompt: string | null = null;
       let deployedCountLabel = '';
 
-      if (autoPlan && autoPlan.recommendedAgentCount >= 2) {
-        const plannedTeam = buildSwarmPlan(text, autoPlan.recommendedAgentCount);
+      if (mergedTools.shouldRunSwarm) {
+        const plannedTeam = buildSwarmPlan(text, mergedTools.swarmAgentCount);
         const specialists = plannedTeam.slice(0, -1);
         let doneCount = 0;
         let failedWorkers = 0;
@@ -1588,7 +2046,7 @@ export default function App() {
             messages: outgoingMessages,
             systemPrompt,
             enableWebSearch:
-              modelConfig.enableWebSearch || Boolean(autoPlan?.shouldEnableWebSearch),
+              modelConfig.enableWebSearch || mergedTools.shouldEnableWebSearch,
             customEndpoint:
               modelConfig.mode === 'custom-relay'
                 ? {
@@ -1614,6 +2072,76 @@ export default function App() {
           modelConfig.mode === 'built-in'
             ? 'Built-in Engine'
             : `${data.model || modelConfig.modelName} · relay`;
+      }
+
+      // Automatically compile & render any ```sculta CAD block directly inside chat
+      let autoScultaPreview: AgentMessage['autoScultaPreview'] = undefined;
+      const scultaBlockMatch = rawReply.match(/```sculta\s*\n([\s\S]*?)```/i);
+      if (scultaBlockMatch?.[1]?.trim()) {
+        const scultaCode = scultaBlockMatch[1].trim();
+        const partAssignments = scultaCode
+          .split('\n')
+          .filter((ln) => /^[a-zA-Z_][a-zA-Z0-9_]*\s*=/.test(ln.trim())).length;
+        const isScene =
+          partAssignments > 1 ||
+          /\b(assembly|kit|pair|multi-?part|scene|cubesat|drone|quadcopter)\b/i.test(text);
+        try {
+          const evalRes = await fetch('/api/sculta/eval', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({
+              code: scultaCode,
+              strict: true,
+              scene: isScene,
+              view: 'quad',
+              mode: 'shaded',
+              size: 480,
+            }),
+          });
+          const evalData = (await evalRes.json()) as {
+            ok?: boolean;
+            pngDataUrl?: string;
+            observation?: {
+              elapsed_ms?: number;
+              parts?: Record<
+                string,
+                {
+                  verts: number;
+                  tris: number;
+                  watertight: boolean;
+                  size: [number, number, number];
+                }
+              >;
+            };
+          };
+          if (evalRes.ok && evalData.ok && evalData.pngDataUrl && evalData.observation?.parts) {
+            const partValues = Object.values(evalData.observation.parts);
+            const verts = partValues.reduce((sum, p) => sum + (p.verts || 0), 0);
+            const tris = partValues.reduce((sum, p) => sum + (p.tris || 0), 0);
+            const watertight = partValues.length > 0 && partValues.every((p) => p.watertight);
+            const firstSize = partValues[0]?.size;
+            const sizeLabel = firstSize
+              ? `${firstSize[0].toFixed(0)} × ${firstSize[1].toFixed(0)} × ${firstSize[2].toFixed(0)} mm`
+              : 'CAD solid';
+            autoScultaPreview = {
+              code: scultaCode,
+              scene: isScene,
+              pngDataUrl: evalData.pngDataUrl,
+              watertight,
+              verts,
+              tris,
+              partsCount: partValues.length,
+              elapsedMs: Math.round(evalData.observation.elapsed_ms ?? 0),
+              sizeLabel,
+            };
+            if (!executedApiLabels.includes('Sculta 3D')) {
+              executedApiLabels.push('Sculta 3D');
+            }
+          }
+        } catch {
+          // Non-fatal: user can still copy/open the script inside Sculta 3D Studio.
+        }
       }
 
       const parsed = parseAgentOutput(rawReply, targetTaskId, taskTitle, new Date().toISOString());
@@ -1678,19 +2206,44 @@ export default function App() {
                           ? `${usedModelLabel} · ${deployedCountLabel}`
                           : `${usedModelLabel} · ${ROLE_POLICIES[role].title}`,
                         autoRouteSummary:
-                          autoPlan?.hasMatches
+                          autoPlan?.hasMatches ||
+                          autoScultaPreview ||
+                          autoBrowserSnapshot ||
+                          mergedTools.activeToolLabels.length > 0
                             ? [
                                 deployedCountLabel ? `Deployed ${deployedCountLabel}` : null,
                                 ...executedApiLabels,
-                                ...autoPlan.matchedSkills
+                                ...(mergedTools.shouldIncludeSandboxHint &&
+                                !executedApiLabels.includes('Code Sandbox')
+                                  ? ['Code Sandbox']
+                                  : []),
+                                ...(mergedTools.shouldIncludeDesignHint &&
+                                !executedApiLabels.includes('Design Studio')
+                                  ? ['Design Studio']
+                                  : []),
+                                ...(mergedTools.shouldEnableWebSearch &&
+                                !executedApiLabels.includes('Web Search')
+                                  ? ['Web Search']
+                                  : []),
+                                ...(autoPlan?.matchedSkills ?? [])
                                   .slice(0, 2)
                                   .map((s) => s.name.replace(/\s*\([^)]*\)/g, '')),
                               ]
                                 .filter(Boolean)
-                                .join(' · ') || autoPlan.summary
+                                .join(' · ') || autoPlan?.summary
                             : undefined,
-                        suggestedStudio: autoPlan?.suggestedStudio ?? undefined,
+                        suggestedStudio: autoScultaPreview
+                          ? 'sculta'
+                          : autoBrowserSnapshot
+                            ? 'browser'
+                            : mergedTools.shouldRunSwarm
+                              ? 'swarm'
+                              : mergedTools.shouldIncludeSandboxHint
+                                ? 'sandbox'
+                                : (autoPlan?.suggestedStudio ?? undefined),
                         autoSwarmReports,
+                        autoBrowserSnapshot,
+                        autoScultaPreview,
                       }
                     : m
                 ),
@@ -1711,6 +2264,7 @@ export default function App() {
 
       if (parsed.artifacts.length > 0 && modelConfig.autoRenderMedia) {
         setSelectedArtifactId(parsed.artifacts[0].id);
+        setWorkbenchTab('files');
         setMobilePreviewOpen(true);
       }
     } catch (err) {
@@ -1790,264 +2344,463 @@ export default function App() {
     }
   };
 
+  const handleApplySlashCommand = (item: SlashCommandItem) => {
+    const stripped = activeSlashMatch
+      ? prompt.slice(0, prompt.length - activeSlashMatch[1].length)
+      : prompt;
+    setPrompt(stripped);
+    setSlashMenuIndex(0);
+    setSlashMenuDismissed(false);
+
+    if (item.kind === 'tool' && item.toolId) {
+      setSelectedChatTools((prev) =>
+        prev.includes(item.toolId!) ? prev : [...prev, item.toolId!]
+      );
+      if (item.workbenchTab) {
+        setWorkbenchTab(item.workbenchTab);
+      }
+      return;
+    }
+    if (item.kind === 'workbench' && item.workbenchTab) {
+      openWorkbenchInChat(item.workbenchTab, item.settingsTab);
+      return;
+    }
+    if (item.actionId === 'export-backup') {
+      handleExportBackup();
+    } else if (item.actionId === 'new-chat') {
+      handleNewTask();
+    } else {
+      const customMacro = suiteState.macros.find((m) => m.command === item.command);
+      if (customMacro) {
+        setSelectedChatTools(customMacro.tools);
+        setPrompt((prev) => `${prev}${prev.trim() ? ' ' : ''}${customMacro.prompt}`);
+      }
+    }
+  };
+
+  const extensionsViewProps: React.ComponentProps<typeof ExtensionsHubView> = {
+    enabledConnectorIds,
+    onToggleConnector: (id) =>
+      setEnabledConnectorIds((prev) =>
+        prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+      ),
+    skills,
+    onToggleSkill: (id) =>
+      setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s))),
+    onAddSkill: (newSkill) =>
+      setSkills((prev) => [
+        { ...newSkill, id: `skill-custom-${Date.now()}`, isCustom: true },
+        ...prev,
+      ]),
+    onDeleteSkill: (id) => setSkills((prev) => prev.filter((s) => s.id !== id)),
+    mcpTools,
+    onInstallMcpTool: (tool) =>
+      setMcpTools((prev) => [...prev, { ...tool, id: `mcp-${Date.now()}` }]),
+    savedDirectApps,
+    onSaveDirectApps: setSavedDirectApps,
+    pairedProviders,
+    oauthRedirectUri,
+    onRefreshPairedStatus: refreshPairedStatus,
+    localBridgeUrl,
+    onLocalBridgeUrlChange: setLocalBridgeUrl,
+    localBridgeConnected,
+    localBridgeUser,
+    onLocalBridgeState: (connected, user) => {
+      setLocalBridgeConnected(connected);
+      setLocalBridgeUser(user);
+    },
+    googleCheckingAuth,
+    googleSigningIn,
+    googleAuthError,
+    googleUserEmail,
+    googleUserName,
+    googleAccessToken,
+    onGoogleSignIn: handleGoogleSignIn,
+    onGoogleSignOut: handleGoogleSignOut,
+    onGoogleAuthExpired: () => {
+      setGoogleAccessToken(null);
+      setGoogleAuthError('Your Google session expired. Please sign in again.');
+    },
+    onSendContextToWorkspace: (promptText) => {
+      setActiveTaskId(null);
+      setSelectedArtifactId(null);
+      setView('workspace');
+      setPrompt(promptText);
+    },
+  };
+
+  const settingsRoomBaseProps: Omit<
+    React.ComponentProps<typeof SettingsRoomView>,
+    'activeTab' | 'onTabChange'
+  > = {
+    engineLabel,
+    modelConfig,
+    hasSessionApiKey: Boolean(memoryAuthToken.trim()),
+    onOpenConnectModel: () => setConnectorOpen(true),
+    backupCounts: {
+      tasks: tasks.length,
+      memoryNotes: memoryNotes.length,
+      reminders: reminders.length,
+      savedScultaModels: savedScultaModels.length,
+      browserBookmarks: browserBookmarks.length,
+    },
+    onExportBackup: handleExportBackup,
+    onTriggerImportBackup: handleTriggerImportBackup,
+    memoryProps: {
+      memoryEnabled,
+      onToggleMemoryEnabled: setMemoryEnabled,
+      memoryNotes,
+      onAddNote: handleAddMemoryNote,
+      onUpdateNote: handleUpdateMemoryNote,
+      onToggleNote: handleToggleMemoryNote,
+      onDeleteNote: handleDeleteMemoryNote,
+      onPruneExpired: handlePruneExpiredMemory,
+      onClearAllMemory: handleClearAllMemory,
+      identity,
+      onUpdateIdentity: setIdentity,
+      reminders,
+      onAddReminder: handleAddReminder,
+      onToggleReminder: handleToggleReminder,
+      onDeleteReminder: handleDeleteReminder,
+      onRunReminder: handleRunReminder,
+    },
+    systemProps: {
+      traces,
+      onClearTraces: () => setTraces([]),
+      mcpTools,
+      onToggleToolEnabled: (id) =>
+        setMcpTools((prev) => prev.map((t) => (t.id === id ? { ...t, enabled: !t.enabled } : t))),
+      onToggleToolApproval: (id) =>
+        setMcpTools((prev) =>
+          prev.map((t) => (t.id === id ? { ...t, requiresApproval: !t.requiresApproval } : t))
+        ),
+      onAddCustomMcpTool: (name, serverUrl, description) =>
+        setMcpTools((prev) => [
+          ...prev,
+          {
+            id: `mcp-${Date.now()}`,
+            name,
+            server: serverUrl,
+            description,
+            permissions: ['network', 'read'],
+            requiresApproval: true,
+            enabled: true,
+            endpoint: serverUrl,
+          },
+        ]),
+      onDeleteMcpTool: (id) => setMcpTools((prev) => prev.filter((t) => t.id !== id)),
+    },
+    onUseStarterPrompt: handleUseStarterPrompt,
+  };
+
+  const suiteViewProps: React.ComponentProps<typeof AtelierSuiteView> = {
+    suiteState,
+    onUpdateSuiteState: setSuiteState,
+    memoryNotes,
+    onRunInChat: (starterPrompt, tools, browserUrl) => {
+      setSelectedChatTools(tools);
+      if (browserUrl) setChatBrowserUrl(browserUrl);
+      setPrompt(starterPrompt);
+      setView('workspace');
+      setMobileSidebarOpen(false);
+    },
+    onOpenWorkbenchTab: (tab) => {
+      setWorkbenchTab(tab);
+      setView('workspace');
+      setMobilePreviewOpen(true);
+    },
+    onOpenScultaCode: (code) => {
+      handleOpenScultaInStudio(code, code.includes('\n') && code.split('\n').length > 4);
+    },
+    workspaceBackupFactory: () =>
+      buildWorkspaceBackup({
+        tasks,
+        memoryNotes,
+        reminders,
+        identity,
+        skills,
+        customScultaModels: savedScultaModels,
+        browserBookmarks,
+      }),
+    onImportBundleSuite: (nextSuite) => {
+      setSuiteState(nextSuite);
+      setBackupNotice({ tone: 'ok', text: 'Imported Universal .atelier bundle into all 10 groups.' });
+    },
+  };
+
   return (
-    <div className="h-screen w-full flex bg-zinc-50 dark:bg-[#0B0D11] text-zinc-900 dark:text-zinc-100 overflow-hidden">
-      {/* Mobile Sidebar Backdrop */}
-      {mobileSidebarOpen && (
-        <div
-          className="fixed inset-0 z-30 bg-black/40 lg:hidden"
-          onClick={() => setMobileSidebarOpen(false)}
-          aria-hidden="true"
-        />
-      )}
-
-      {/* Left Sidebar Navigation */}
+    <div className="h-screen w-full flex flex-col lg:flex-row bg-canvas text-ink overflow-hidden">
+      {/* Left Primary 5-Room Icon Rail (Desktop) */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-40 w-[264px] shrink-0 flex flex-col bg-white/95 dark:bg-[#0D1016] border-r border-zinc-200/80 dark:border-zinc-800/80 transition-transform duration-200 ${
-          mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
-        }`}
+        aria-label="Primary rooms"
+        className="hidden lg:flex w-[72px] shrink-0 flex-col items-center justify-between py-3.5 bg-rail border-r border-hairline"
       >
-        <div className="flex items-center justify-between px-4 h-14 border-b border-zinc-200/70 dark:border-zinc-800/70 shrink-0">
+        <div className="flex flex-col items-center gap-5 w-full">
+          {/* Geometric brand mark (no generic sparkles) */}
           <button
             type="button"
-            onClick={handleNewTask}
-            className="inline-flex items-center gap-2.5 text-[15px] font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap"
+            onClick={() => setView('hub')}
+            title="Atelier Agent — Home Hub"
+            aria-label="Atelier Agent Home Hub"
+            className="w-10 h-10 rounded-xl bg-[#14161A] dark:bg-[#F2F4F8] text-white dark:text-[#0A0C10] inline-flex items-center justify-center font-display font-bold text-base shadow-xs hover:opacity-90 transition-opacity"
           >
-            <span className="w-7 h-7 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 inline-flex items-center justify-center shadow-xs">
-              <Sparkles className="w-3.5 h-3.5" />
-            </span>
-            Atelier Agent
-          </button>
-          <button
-            type="button"
-            onClick={() => setMobileSidebarOpen(false)}
-            aria-label="Close navigation sidebar"
-            className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-md text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-800"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
-
-        <div className="p-3 space-y-1 shrink-0">
-          <button
-            type="button"
-            onClick={handleNewTask}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-white bg-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 rounded-xl shadow-xs hover:bg-zinc-800 dark:hover:bg-white transition-all"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            New Task
+            A
           </button>
 
-          <nav className="pt-2 space-y-0.5" aria-label="Workspace sections">
+          <nav className="flex flex-col items-center gap-1.5 w-full px-1.5" aria-label="Workspace rooms">
             {(
               [
-                { id: 'workspace' as const, label: 'Workspace', icon: MessageSquare },
-                { id: 'browser' as const, label: 'Agent Browser', icon: Globe },
-                { id: 'sculta' as const, label: 'Sculta 3D', icon: Box },
-                { id: 'swarm' as const, label: 'Agent Swarm', icon: Layers, count: 100 },
-                { id: 'sandbox' as const, label: 'Code Sandbox', icon: TerminalSquare },
-                { id: 'design' as const, label: 'Design Studio', icon: Palette },
-                {
-                  id: 'extensions' as const,
-                  label: 'Extensions',
-                  icon: Blocks,
-                  count:
-                    pairedProviders.filter((p) => p.connected).length +
-                    (localBridgeConnected ? 1 : 0) +
-                    (googleAccessToken ? 1 : 0) +
-                    skills.filter((s) => s.enabled).length,
-                },
-                { id: 'library' as const, label: 'Deliverables', icon: FolderOpen, count: allArtifacts.length },
-                { id: 'capabilities' as const, label: 'Capabilities', icon: Compass },
-                {
-                  id: 'memory' as const,
-                  label: 'Memory & Identity',
-                  icon: BookmarkCheck,
-                  count: memoryEnabled ? memoryNotes.filter((n) => n.enabled).length : undefined,
-                },
-                {
-                  id: 'system' as const,
-                  label: 'System & Safety',
-                  icon: ShieldCheck,
-                },
+                { id: 'hub', label: 'Home', icon: LayoutGrid, active: view === 'hub' },
+                { id: 'workspace', label: 'Chat', icon: MessageSquare, active: view === 'workspace' },
+                { id: 'studios', label: 'Studios', icon: Boxes, active: isStudioView },
+                { id: 'extensions', label: 'Connect', icon: Blocks, active: view === 'extensions' },
+                { id: 'settings', label: 'Settings', icon: SlidersHorizontal, active: view === 'settings' },
               ] as const
-            ).map((item) => {
-              const Icon = item.icon;
-              const active = view === item.id;
+            ).map((room) => {
+              const Icon = room.icon;
               return (
                 <button
-                  key={item.id}
+                  key={room.id}
                   type="button"
                   onClick={() => {
-                    setView(item.id);
-                    setMobileSidebarOpen(false);
+                    if (room.id === 'studios') {
+                      setView(lastStudioView);
+                    } else {
+                      setView(room.id);
+                    }
                   }}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium rounded-lg transition-all ${
-                    active
-                      ? 'bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-50 shadow-2xs ring-1 ring-zinc-200/80 dark:ring-zinc-700/70'
-                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  aria-current={room.active ? 'page' : undefined}
+                  className={`w-full py-2 px-1 rounded-xl flex flex-col items-center justify-center gap-1 transition-all ${
+                    room.active
+                      ? 'bg-panel text-[#2554E8] dark:text-[#5687FF] shadow-2xs ring-1 ring-[#E4E1D9] dark:ring-[#212734]'
+                      : 'text-ink-secondary hover:bg-panel/60 hover:text-ink'
                   }`}
                 >
-                  <span className="inline-flex items-center gap-2.5 whitespace-nowrap truncate">
-                    <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-blue-600 dark:text-blue-400' : ''}`} />
-                    <span className="truncate">{item.label}</span>
-                  </span>
-                  {'count' in item && item.count !== undefined && (
-                    <span className="text-[11px] font-mono tabular-nums text-zinc-500">
-                      {item.count}
-                    </span>
-                  )}
+                  <Icon className="w-[18px] h-[18px] shrink-0" />
+                  <span className="text-[10px] font-medium leading-none">{room.label}</span>
                 </button>
               );
             })}
           </nav>
         </div>
 
-        {/* Task History */}
-        <div className="flex-1 min-h-0 flex flex-col border-t border-zinc-200/80 dark:border-zinc-800/80">
-          <div className="px-4 pt-3 pb-1.5 text-[11px] font-semibold text-zinc-500 dark:text-zinc-400">
-            Recent Tasks
-          </div>
-          <div className="flex-1 overflow-y-auto px-2 pb-3 space-y-0.5">
-            {tasks.map((task) => {
-              const selected = view === 'workspace' && activeTaskId === task.id;
-              return (
-                <div
-                  key={task.id}
-                  className={`group flex items-center gap-1 rounded-md px-2 py-1.5 transition-colors ${
-                    selected
-                      ? 'bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 shadow-2xs'
-                      : 'border border-transparent hover:bg-zinc-200/50 dark:hover:bg-zinc-900'
-                  }`}
-                >
-                  <button
-                    type="button"
-                    onClick={() => handleSelectTask(task)}
-                    className="flex-1 min-w-0 text-left"
-                  >
-                    <div className="text-xs font-medium text-zinc-800 dark:text-zinc-200 truncate">
-                      {task.title}
-                    </div>
-                    <div className="text-[10px] text-zinc-500 truncate mt-0.5 tabular-nums">
-                      {task.artifacts.length} file{task.artifacts.length === 1 ? '' : 's'}
-                    </div>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => handleDeleteTask(task.id)}
-                    aria-label={`Delete task ${task.title}`}
-                    className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-6 h-6 inline-flex items-center justify-center rounded text-zinc-400 hover:text-red-600 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-opacity shrink-0"
-                  >
-                    <Trash2 className="w-3.5 h-3.5" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        </div>
-
-        {/* Model Connector Trigger */}
-        <div className="p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 shrink-0">
+        <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+          <button
+            type="button"
+            onClick={() => setCommandPaletteOpen(true)}
+            title="Jump anywhere (⌘K / Ctrl+K)"
+            aria-label="Open command palette"
+            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
+          >
+            <Search className="w-[18px] h-[18px]" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setDarkMode((d) => !d)}
+            title={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
+          >
+            {darkMode ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
+          </button>
           <button
             type="button"
             onClick={() => setConnectorOpen(true)}
-            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left rounded-xl bg-zinc-50 dark:bg-zinc-900/80 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 hover:shadow-2xs transition-all"
+            title={`Active model: ${engineLabel}`}
+            aria-label="Configure AI model"
+            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
           >
-            <div className="min-w-0">
-              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider font-semibold text-zinc-500 dark:text-zinc-400">
-                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
-                Active model
-              </div>
-              <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate mt-0.5">
-                {engineLabel}
-              </div>
-            </div>
-            <Settings2 className="w-4 h-4 text-zinc-400 shrink-0" />
+            <Settings2 className="w-[18px] h-[18px]" />
           </button>
         </div>
       </aside>
 
       {/* Main Content Area */}
-      <div className="flex-1 min-w-0 flex flex-col">
-        {/* Top Bar */}
-        <header className="h-14 px-4 sm:px-6 border-b border-zinc-200/80 dark:border-zinc-800/70 bg-white/85 dark:bg-[#0B0D12]/85 backdrop-blur-md flex items-center justify-between gap-4 shrink-0">
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
+        {/* Clean Minimal Top Bar */}
+        <header className="h-13 px-4 sm:px-5 border-b border-hairline bg-panel/90 backdrop-blur-md flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
-            <button
-              type="button"
-              onClick={() => setMobileSidebarOpen(true)}
-              aria-label="Open navigation sidebar"
-              className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-md text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
-            >
-              <PanelLeft className="w-4 h-4" />
-            </button>
-            <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-              {view === 'browser'
-                ? 'Agent Browser — AI Web Studio'
-                : view === 'sculta'
-                  ? 'Sculta 3D Studio (Rust WASM CAD)'
-                  : view === 'swarm'
-                    ? 'Agent Swarm Studio (1–100 Agents)'
-                  : view === 'sandbox'
-                    ? 'Code Sandbox Studio'
-                  : view === 'design'
-                  ? 'Design Studio'
-                  : view === 'extensions'
-                  ? 'Extensions Hub'
-                  : view === 'library'
-                    ? 'Deliverables Library'
-                    : view === 'capabilities'
-                      ? 'Capabilities Guide'
-                      : view === 'memory'
-                        ? 'Memory, Identity & Reminders'
-                        : view === 'system'
-                          ? 'System, Stack & Safety'
-                          : activeTask
-                            ? activeTask.title
-                            : 'New Agent Task'}
+            {view === 'workspace' && (
+              <button
+                type="button"
+                onClick={() => setMobileSidebarOpen(true)}
+                aria-label="Open chat history"
+                className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg text-ink-secondary hover:bg-subtle shrink-0"
+              >
+                <PanelLeft className="w-4 h-4" />
+              </button>
+            )}
+            <div className="flex items-center gap-2 min-w-0 text-sm">
+              <span className="font-display font-semibold text-ink whitespace-nowrap">
+                {view === 'hub'
+                  ? 'Atelier Agent'
+                  : view === 'workspace'
+                    ? 'Chat'
+                    : isStudioView
+                      ? 'Studios'
+                      : view === 'extensions'
+                        ? 'Connect'
+                        : 'Settings'}
+              </span>
+              {view === 'workspace' && activeTask && (
+                <>
+                  <span className="text-ink-muted" aria-hidden="true">/</span>
+                  <span className="text-ink-secondary font-normal truncate">{activeTask.title}</span>
+                </>
+              )}
+              {isStudioView && (
+                <>
+                  <span className="text-ink-muted" aria-hidden="true">/</span>
+                  <span className="text-ink-secondary font-normal truncate">
+                    {STUDIO_NAV_ITEMS.find((s) => s.id === view)?.label}
+                  </span>
+                </>
+              )}
             </div>
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            {backupNotice && (
+              <div
+                className={`hidden md:inline-flex items-center gap-2 px-3 py-1 rounded-lg text-xs border ${
+                  backupNotice.tone === 'ok'
+                    ? 'border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-800 dark:text-emerald-200'
+                    : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200'
+                }`}
+              >
+                <span className="truncate max-w-[260px]">{backupNotice.text}</span>
+                <button
+                  type="button"
+                  onClick={() => setBackupNotice(null)}
+                  aria-label="Dismiss backup notice"
+                  className="opacity-70 hover:opacity-100"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setCommandPaletteOpen(true)}
+              aria-label="Open command palette"
+              className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs text-ink-secondary bg-subtle border border-hairline rounded-lg hover:text-ink hover:border-strong transition-colors whitespace-nowrap shrink-0"
+            >
+              <Search className="w-3.5 h-3.5" />
+              <span className="hidden sm:inline">Jump</span>
+              <kbd className="hidden sm:inline text-[10px] font-mono text-ink-muted">⌘K</kbd>
+            </button>
+
             <button
               type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="w-8 h-8 inline-flex items-center justify-center rounded-md border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors"
+              className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg border border-hairline bg-subtle text-ink-secondary"
             >
               {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
             </button>
-            {view === 'workspace' && activeTask && activeTask.artifacts.length > 0 && (
+
+            {view === 'workspace' && (
               <button
                 type="button"
                 onClick={() => setMobilePreviewOpen((o) => !o)}
-                aria-label="Toggle deliverables preview panel"
-                className="xl:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-zinc-200 dark:border-zinc-800 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+                aria-label="Toggle live workbench panel"
+                className="xl:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-hairline bg-panel rounded-lg hover:bg-subtle whitespace-nowrap"
               >
                 <PanelRight className="w-3.5 h-3.5" />
-                Preview ({activeTask.artifacts.length})
+                Workbench
+                {activeTask && activeTask.artifacts.length > 0 ? ` (${activeTask.artifacts.length})` : ''}
               </button>
             )}
+
             <button
               type="button"
               onClick={() => setConnectorOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors shadow-2xs whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink bg-panel border border-strong rounded-lg hover:bg-subtle transition-colors whitespace-nowrap shrink-0"
             >
-              Connect Model
+              {engineLabel}
             </button>
           </div>
         </header>
 
+        {/* Dedicated Studio Room Switcher Bar (shown ONLY inside the Studios room) */}
+        {isStudioView && (
+          <div className="px-4 sm:px-5 border-b border-hairline bg-rail/60 overflow-x-auto shrink-0">
+            <nav
+              aria-label="Studio rooms"
+              className="flex items-center gap-1 py-1.5 min-w-max"
+            >
+              {STUDIO_NAV_ITEMS.map((studio) => {
+                const Icon = studio.icon;
+                const active = view === studio.id;
+                return (
+                  <button
+                    key={studio.id}
+                    type="button"
+                    onClick={() => {
+                      setLastStudioView(studio.id);
+                      setView(studio.id);
+                    }}
+                    className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
+                      active
+                        ? 'bg-panel text-ink shadow-2xs ring-1 ring-[#E4E1D9] dark:ring-[#212734]'
+                        : 'text-ink-secondary hover:text-ink hover:bg-panel/50'
+                    }`}
+                  >
+                    <Icon
+                      className={`w-3.5 h-3.5 shrink-0 ${
+                        active ? 'text-[#2554E8] dark:text-[#5687FF]' : 'text-ink-muted'
+                      }`}
+                    />
+                    <span>{studio.label}</span>
+                    {studio.id === 'library' && allArtifacts.length > 0 && (
+                      <span className="text-[11px] font-mono tabular-nums text-ink-muted">
+                        {allArtifacts.length}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </nav>
+          </div>
+        )}
+
         {/* Body */}
         <main className="flex-1 min-h-0 overflow-hidden">
-          {view === 'browser' ? (
+          {view === 'hub' ? (
+            <AtelierHubView
+              engineLabel={engineLabel}
+              tasks={tasks}
+              artifactCount={allArtifacts.length}
+              connectedCount={connectedExtensionsCount}
+              enabledSkillCount={skills.filter((s) => s.enabled).length}
+              memoryCount={memoryEnabled ? memoryNotes.filter((n) => n.enabled).length : 0}
+              savedScultaCount={savedScultaModels.length}
+              bookmarks={browserBookmarks}
+              onNavigate={navigateToRoom}
+              onQuickPrompt={handleQuickPromptFromHub}
+              onSelectTask={handleSelectTask}
+              onNewTask={handleNewTask}
+              onOpenConnectModel={() => setConnectorOpen(true)}
+              onOpenBookmark={handleOpenUrlInBrowser}
+              onExportBackup={handleExportBackup}
+            />
+          ) : view === 'browser' ? (
             <AgentBrowserView
               activeModelLabel={engineLabel}
+              initialUrl={browserDeepLink}
+              bookmarks={browserBookmarks}
+              onToggleBookmark={handleToggleBrowserBookmark}
               onRunModelPrompt={runModelPrompt}
               onSendToWorkspace={handleSendSynthesisToWorkspace}
             />
           ) : view === 'sculta' ? (
             <ScultaStudioView
               activeModelLabel={engineLabel}
+              initialScript={scultaDeepLink}
+              savedModels={savedScultaModels}
+              onSaveModel={handleSaveScultaModel}
+              onDeleteModel={handleDeleteScultaModel}
               onRunModelPrompt={runModelPrompt}
               onSendToWorkspace={handleSendSynthesisToWorkspace}
             />
@@ -2063,123 +2816,123 @@ export default function App() {
               onRunModelPrompt={runModelPrompt}
               onSaveArtifact={handleSaveDesignArtifact}
             />
+          ) : view === 'suite' ? (
+            <AtelierSuiteView {...suiteViewProps} />
           ) : view === 'design' ? (
             <DesignStudioView
               onSaveArtifact={handleSaveDesignArtifact}
               onUsePrompt={handleUseStarterPrompt}
             />
           ) : view === 'extensions' ? (
-            <ExtensionsHubView
-              enabledConnectorIds={enabledConnectorIds}
-              onToggleConnector={(id) =>
-                setEnabledConnectorIds((prev) =>
-                  prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
-                )
-              }
-              skills={skills}
-              onToggleSkill={(id) =>
-                setSkills((prev) => prev.map((s) => (s.id === id ? { ...s, enabled: !s.enabled } : s)))
-              }
-              onAddSkill={(newSkill) =>
-                setSkills((prev) => [
-                  { ...newSkill, id: `skill-custom-${Date.now()}`, isCustom: true },
-                  ...prev,
-                ])
-              }
-              onDeleteSkill={(id) => setSkills((prev) => prev.filter((s) => s.id !== id))}
-              mcpTools={mcpTools}
-              onInstallMcpTool={(tool) =>
-                setMcpTools((prev) => [...prev, { ...tool, id: `mcp-${Date.now()}` }])
-              }
-              savedDirectApps={savedDirectApps}
-              onSaveDirectApps={setSavedDirectApps}
-              pairedProviders={pairedProviders}
-              oauthRedirectUri={oauthRedirectUri}
-              onRefreshPairedStatus={refreshPairedStatus}
-              localBridgeUrl={localBridgeUrl}
-              onLocalBridgeUrlChange={setLocalBridgeUrl}
-              localBridgeConnected={localBridgeConnected}
-              localBridgeUser={localBridgeUser}
-              onLocalBridgeState={(connected, user) => {
-                setLocalBridgeConnected(connected);
-                setLocalBridgeUser(user);
-              }}
-              googleCheckingAuth={googleCheckingAuth}
-              googleSigningIn={googleSigningIn}
-              googleAuthError={googleAuthError}
-              googleUserEmail={googleUserEmail}
-              googleUserName={googleUserName}
-              googleAccessToken={googleAccessToken}
-              onGoogleSignIn={handleGoogleSignIn}
-              onGoogleSignOut={handleGoogleSignOut}
-              onGoogleAuthExpired={() => {
-                setGoogleAccessToken(null);
-                setGoogleAuthError('Your Google session expired. Please sign in again.');
-              }}
-              onSendContextToWorkspace={(promptText) => {
-                setActiveTaskId(null);
-                setSelectedArtifactId(null);
-                setView('workspace');
-                setPrompt(promptText);
-              }}
-            />
+            <ExtensionsHubView {...extensionsViewProps} />
           ) : view === 'library' ? (
             <LibraryView artifacts={allArtifacts} onOpenArtifact={handleOpenArtifactFromLibrary} />
-          ) : view === 'capabilities' ? (
-            <CapabilitiesView onUsePrompt={handleUseStarterPrompt} />
-          ) : view === 'memory' ? (
-            <MemoryRemindersView
-              memoryEnabled={memoryEnabled}
-              onToggleMemoryEnabled={setMemoryEnabled}
-              memoryNotes={memoryNotes}
-              onAddNote={handleAddMemoryNote}
-              onUpdateNote={handleUpdateMemoryNote}
-              onToggleNote={handleToggleMemoryNote}
-              onDeleteNote={handleDeleteMemoryNote}
-              onPruneExpired={handlePruneExpiredMemory}
-              onClearAllMemory={handleClearAllMemory}
-              identity={identity}
-              onUpdateIdentity={setIdentity}
-              reminders={reminders}
-              onAddReminder={handleAddReminder}
-              onToggleReminder={handleToggleReminder}
-              onDeleteReminder={handleDeleteReminder}
-              onRunReminder={handleRunReminder}
-            />
-          ) : view === 'system' ? (
-            <SystemSafetyView
-              traces={traces}
-              onClearTraces={() => setTraces([])}
-              mcpTools={mcpTools}
-              onToggleToolEnabled={(id) =>
-                setMcpTools((prev) => prev.map((t) => (t.id === id ? { ...t, enabled: !t.enabled } : t)))
-              }
-              onToggleToolApproval={(id) =>
-                setMcpTools((prev) =>
-                  prev.map((t) => (t.id === id ? { ...t, requiresApproval: !t.requiresApproval } : t))
-                )
-              }
-              onAddCustomMcpTool={(name, serverUrl, description) =>
-                setMcpTools((prev) => [
-                  ...prev,
-                  {
-                    id: `mcp-${Date.now()}`,
-                    name,
-                    server: serverUrl,
-                    description,
-                    permissions: ['network', 'read'],
-                    requiresApproval: true,
-                    enabled: true,
-                    endpoint: serverUrl,
-                  },
-                ])
-              }
-              onDeleteMcpTool={(id) => setMcpTools((prev) => prev.filter((t) => t.id !== id))}
+          ) : view === 'settings' ? (
+            <SettingsRoomView
+              {...settingsRoomBaseProps}
+              activeTab={settingsTab}
+              onTabChange={setSettingsTab}
             />
           ) : (
             <div className="h-full flex overflow-hidden relative">
+              {/* Mobile Task Drawer Backdrop */}
+              {mobileSidebarOpen && (
+                <div
+                  className="fixed inset-0 z-30 bg-black/40 lg:hidden"
+                  onClick={() => setMobileSidebarOpen(false)}
+                  aria-hidden="true"
+                />
+              )}
+
+              {/* Dedicated Full-Height Chat History Drawer (ONLY inside Chat room!) */}
+              <aside
+                aria-label="Recent chats"
+                className={`fixed lg:static inset-y-0 left-0 z-40 w-[236px] shrink-0 flex flex-col bg-panel border-r border-hairline transition-transform duration-200 ${
+                  mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
+                }`}
+              >
+                <div className="p-3 space-y-2.5 border-b border-hairline shrink-0">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-semibold text-ink">Chats</span>
+                    <button
+                      type="button"
+                      onClick={() => setMobileSidebarOpen(false)}
+                      aria-label="Close chat history"
+                      className="lg:hidden w-7 h-7 inline-flex items-center justify-center rounded-md text-ink-muted hover:bg-subtle"
+                    >
+                      <X className="w-4 h-4" />
+                    </button>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleNewTask}
+                    className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold rounded-xl bg-[#14161A] dark:bg-[#F2F4F8] text-white dark:text-[#0A0C10] hover:opacity-90 transition-opacity"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    New Chat
+                  </button>
+                  <div className="relative">
+                    <Search className="w-3.5 h-3.5 text-ink-muted absolute left-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <input
+                      type="text"
+                      value={taskSearch}
+                      onChange={(e) => setTaskSearch(e.target.value)}
+                      placeholder="Filter chats..."
+                      aria-label="Filter chats"
+                      className="w-full pl-8 pr-2.5 py-1.5 text-xs rounded-lg bg-subtle border border-hairline text-ink placeholder:text-ink-muted focus:outline-none focus:border-[#2554E8] dark:focus:border-[#5687FF]"
+                    />
+                  </div>
+                </div>
+
+                <div className="flex-1 overflow-y-auto p-2 space-y-0.5">
+                  {filteredTasks.map((task) => {
+                    const selected = activeTaskId === task.id;
+                    return (
+                      <div
+                        key={task.id}
+                        className={`group flex items-center gap-1 rounded-xl px-2.5 py-2 transition-colors ${
+                          selected
+                            ? 'bg-subtle text-ink ring-1 ring-[#E4E1D9] dark:ring-[#212734]'
+                            : 'hover:bg-subtle/60 text-ink-secondary'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => handleSelectTask(task)}
+                          className="flex-1 min-w-0 text-left"
+                        >
+                          <div className="text-xs font-medium text-ink truncate">
+                            {task.title}
+                          </div>
+                          <div className="text-[11px] text-ink-muted truncate mt-0.5 tabular-nums">
+                            {task.artifacts.length} file{task.artifacts.length === 1 ? '' : 's'}
+                          </div>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDeleteTask(task.id)}
+                          aria-label={`Delete task ${task.title}`}
+                          className="opacity-0 group-hover:opacity-100 focus:opacity-100 w-6 h-6 inline-flex items-center justify-center rounded text-ink-muted hover:text-red-600 hover:bg-panel transition-opacity shrink-0"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    );
+                  })}
+                  {filteredTasks.length === 0 && (
+                    <div className="py-8 text-center text-xs text-ink-muted">
+                      No matching chats.
+                    </div>
+                  )}
+                </div>
+              </aside>
+
               {/* Left Thread Column */}
-              <div className="flex-1 min-w-0 xl:max-w-[500px] 2xl:max-w-[560px] flex flex-col border-r border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950">
+              <div
+                className={`${
+                  workbenchExpanded ? 'xl:hidden' : ''
+                } flex-1 min-w-0 xl:max-w-[490px] 2xl:max-w-[540px] flex flex-col border-r border-hairline bg-panel`}
+              >
                 <div className="flex-1 overflow-y-auto px-5 py-6 space-y-6">
                   {!activeTask ? (
                     <div className="max-w-lg mx-auto py-8 sm:py-12 space-y-6">
@@ -2334,12 +3087,30 @@ export default function App() {
                                         {msg.suggestedStudio && (
                                           <button
                                             type="button"
-                                            onClick={() => setView(msg.suggestedStudio!)}
+                                            onClick={() => {
+                                              if (msg.suggestedStudio === 'sculta' && msg.autoScultaPreview) {
+                                                handleOpenScultaInStudio(
+                                                  msg.autoScultaPreview.code,
+                                                  msg.autoScultaPreview.scene
+                                                );
+                                              } else if (
+                                                msg.suggestedStudio === 'browser' &&
+                                                msg.autoBrowserSnapshot
+                                              ) {
+                                                handleOpenUrlInBrowser(msg.autoBrowserSnapshot.url);
+                                              } else {
+                                                openWorkbenchInChat(msg.suggestedStudio!);
+                                              }
+                                            }}
                                             className="font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
                                           >
                                             {msg.suggestedStudio === 'swarm'
                                               ? 'Open in Agent Swarm →'
-                                              : 'Run in Code Sandbox →'}
+                                              : msg.suggestedStudio === 'browser'
+                                                ? 'Open in Agent Browser →'
+                                                : msg.suggestedStudio === 'sculta'
+                                                  ? 'Open in Sculta 3D →'
+                                                  : 'Run in Code Sandbox →'}
                                           </button>
                                         )}
                                       </div>
@@ -2359,6 +3130,77 @@ export default function App() {
                                             </p>
                                           </div>
                                         ))}
+                                      </div>
+                                    )}
+                                    {msg.autoBrowserSnapshot && (
+                                      <div className="mt-2 p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-wrap items-center justify-between gap-2">
+                                        <div className="min-w-0 flex items-center gap-2.5">
+                                          <div className="w-8 h-8 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200/70 dark:border-blue-800/60 flex items-center justify-center shrink-0">
+                                            <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                                          </div>
+                                          <div className="min-w-0">
+                                            <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                                              {msg.autoBrowserSnapshot.title}
+                                            </div>
+                                            <div className="text-[11px] font-mono text-zinc-500 truncate">
+                                              ~{msg.autoBrowserSnapshot.estimatedTokens.toLocaleString()} tok ({msg.autoBrowserSnapshot.tokenSavingsPct}% smaller) · {msg.autoBrowserSnapshot.elementCount} refs ·{' '}
+                                              {msg.autoBrowserSnapshot.injectionCount === 0
+                                                ? 'Clean'
+                                                : `${msg.autoBrowserSnapshot.injectionCount} flagged`}
+                                            </div>
+                                          </div>
+                                        </div>
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            handleOpenUrlInBrowser(msg.autoBrowserSnapshot!.url)
+                                          }
+                                          className="text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                                        >
+                                          Open in Agent Browser →
+                                        </button>
+                                      </div>
+                                    )}
+                                    {msg.autoScultaPreview && (
+                                      <div className="mt-2 p-2.5 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-white dark:bg-zinc-950 flex flex-col sm:flex-row items-start sm:items-center gap-3">
+                                        <img
+                                          src={msg.autoScultaPreview.pngDataUrl}
+                                          alt="Compiled Sculta 3D quad preview"
+                                          className="w-full sm:w-32 h-24 object-contain rounded-md bg-zinc-950 border border-zinc-200 dark:border-zinc-800 shrink-0"
+                                        />
+                                        <div className="min-w-0 flex-1 space-y-1">
+                                          <div className="flex flex-wrap items-center gap-2">
+                                            <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                                              Sculta 3D Live Render
+                                            </span>
+                                            <span
+                                              className={`text-[10px] font-mono font-semibold px-1.5 py-0.5 rounded ${
+                                                msg.autoScultaPreview.watertight
+                                                  ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                                                  : 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'
+                                              }`}
+                                            >
+                                              {msg.autoScultaPreview.watertight
+                                                ? 'Watertight'
+                                                : 'Check mesh'}
+                                            </span>
+                                          </div>
+                                          <div className="text-[11px] font-mono text-zinc-500">
+                                            {msg.autoScultaPreview.partsCount} part{msg.autoScultaPreview.partsCount === 1 ? '' : 's'} · {msg.autoScultaPreview.verts.toLocaleString()} verts · {msg.autoScultaPreview.tris.toLocaleString()} tris · {msg.autoScultaPreview.sizeLabel} · {msg.autoScultaPreview.elapsedMs}ms
+                                          </div>
+                                          <button
+                                            type="button"
+                                            onClick={() =>
+                                              handleOpenScultaInStudio(
+                                                msg.autoScultaPreview!.code,
+                                                msg.autoScultaPreview!.scene
+                                              )
+                                            }
+                                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:underline pt-0.5"
+                                          >
+                                            Open & export in Sculta 3D (.GLB / .STEP / .STL) →
+                                          </button>
+                                        </div>
                                       </div>
                                     )}
                                   </div>
@@ -2727,22 +3569,136 @@ export default function App() {
                     )}
                   </div>
 
-                  {autoRouteEnabled && prompt.trim() && liveAutoRoute && liveAutoRoute.hasMatches && (
-                    <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500 dark:text-zinc-400">
-                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-                        <Sparkles className="w-3 h-3 text-blue-600 dark:text-blue-400 shrink-0" />
-                        <span className="truncate">
-                          <span className="font-medium text-zinc-700 dark:text-zinc-300">Auto:</span>{' '}
-                          {liveAutoRoute.summary}
-                        </span>
+                  {/* Multi-select Simultaneous Tools Strip (combine any tools on one message) */}
+                  <div className="mb-2 space-y-1.5">
+                    <div className="flex items-center flex-wrap gap-1 pb-0.5">
+                      <span className="text-[10px] font-medium uppercase tracking-wider text-ink-muted pr-1 shrink-0">
+                        Use now
                       </span>
-                      {liveAutoRoute.suggestedStudio && (
+                      {CHAT_TOOLS.map((tool) => {
+                        const active = selectedChatTools.includes(tool.id);
+                        const ToolIcon =
+                          tool.id === 'browser'
+                            ? Globe
+                            : tool.id === 'sculta'
+                              ? Box
+                              : tool.id === 'swarm'
+                                ? Layers
+                                : tool.id === 'sandbox'
+                                  ? TerminalSquare
+                                  : tool.id === 'web'
+                                    ? Search
+                                    : Palette;
+                        return (
+                          <button
+                            key={tool.id}
+                            type="button"
+                            onClick={() => toggleChatTool(tool.id)}
+                            aria-pressed={active}
+                            title={`${tool.shortHint} (${tool.slash})`}
+                            className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded-lg border transition-colors whitespace-nowrap shrink-0 ${
+                              active
+                                ? 'border-[#2554E8] dark:border-[#5687FF] bg-[#2554E8]/10 dark:bg-[#5687FF]/15 text-[#2554E8] dark:text-[#7DA4FF]'
+                                : 'border-hairline bg-subtle/60 text-ink-secondary hover:text-ink hover:border-strong'
+                            }`}
+                          >
+                            <ToolIcon className="w-3 h-3 shrink-0" />
+                            <span>{tool.label}</span>
+                          </button>
+                        );
+                      })}
+                      {selectedChatTools.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => setView(liveAutoRoute.suggestedStudio!)}
-                          className="font-semibold text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                          onClick={() => {
+                            setSelectedChatTools([]);
+                            setChatBrowserUrl('');
+                          }}
+                          className="ml-auto inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium text-ink-muted hover:text-ink whitespace-nowrap shrink-0"
                         >
-                          {liveAutoRoute.suggestedStudio === 'swarm' ? 'Open Swarm →' : 'Open Sandbox →'}
+                          <X className="w-3 h-3" />
+                          Clear ({selectedChatTools.length})
+                        </button>
+                      )}
+                    </div>
+
+                    {suiteState.presets.length > 0 && (
+                      <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5 text-[11px]">
+                        <span className="text-[10px] font-medium uppercase tracking-wider text-ink-muted shrink-0">
+                          Presets
+                        </span>
+                        {suiteState.presets.slice(0, 4).map((preset) => (
+                          <button
+                            key={preset.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedChatTools(preset.tools);
+                              if (preset.defaultUrl) setChatBrowserUrl(preset.defaultUrl);
+                            }}
+                            className="px-2 py-0.5 rounded-md text-ink-secondary hover:text-ink hover:bg-subtle transition-colors whitespace-nowrap shrink-0"
+                          >
+                            {preset.name}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => openWorkbenchInChat('suite')}
+                          className="ml-auto font-medium text-[#2554E8] dark:text-[#5687FF] hover:underline whitespace-nowrap shrink-0"
+                        >
+                          All 200 →
+                        </button>
+                      </div>
+                    )}
+
+                    {selectedChatTools.includes('browser') && (
+                      <div className="flex items-center gap-2 px-2.5 py-1.5 rounded-lg border border-hairline bg-subtle/60">
+                        <Globe className="w-3.5 h-3.5 text-[#2554E8] dark:text-[#5687FF] shrink-0" />
+                        <input
+                          type="url"
+                          value={chatBrowserUrl}
+                          onChange={(e) => setChatBrowserUrl(e.target.value)}
+                          placeholder="Optional public URL to read in Agent Browser (e.g. https://news.ycombinator.com)"
+                          aria-label="Agent Browser URL for this chat message"
+                          className="flex-1 min-w-0 bg-transparent text-xs text-ink placeholder:text-ink-muted focus:outline-none"
+                        />
+                        {chatBrowserUrl && (
+                          <button
+                            type="button"
+                            onClick={() => setChatBrowserUrl('')}
+                            aria-label="Clear URL"
+                            className="text-ink-muted hover:text-ink"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+
+                  {liveMergedTools && liveMergedTools.activeToolLabels.length > 0 && (
+                    <div className="mb-2 flex items-center justify-between gap-2 text-[11px] text-ink-secondary">
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        <Sparkles className="w-3 h-3 text-[#2554E8] dark:text-[#5687FF] shrink-0" />
+                        <span className="truncate">
+                          <span className="font-medium text-ink">
+                            {selectedChatTools.length > 0 ? 'Running together:' : 'Auto:'}
+                          </span>{' '}
+                          {liveMergedTools.activeToolLabels.join(' + ')}
+                        </span>
+                      </span>
+                      {liveAutoRoute?.suggestedStudio && (
+                        <button
+                          type="button"
+                          onClick={() => openWorkbenchInChat(liveAutoRoute.suggestedStudio!)}
+                          className="font-semibold text-[#2554E8] dark:text-[#5687FF] hover:underline whitespace-nowrap shrink-0"
+                        >
+                          {liveAutoRoute.suggestedStudio === 'swarm'
+                            ? 'Open Swarm here →'
+                            : liveAutoRoute.suggestedStudio === 'browser'
+                              ? 'Open Browser here →'
+                              : liveAutoRoute.suggestedStudio === 'sculta'
+                                ? 'Open 3D CAD here →'
+                                : 'Open Code here →'}
                         </button>
                       )}
                     </div>
@@ -2779,30 +3735,113 @@ export default function App() {
                     </div>
                   )}
 
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      void runAgent();
-                    }}
-                    className="flex flex-col gap-2 rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#11141B] p-3 shadow-sm focus-within:ring-2 focus-within:ring-blue-500/30 focus-within:border-blue-500 transition-shadow"
-                  >
-                    <textarea
-                      rows={2}
-                      value={prompt}
-                      onChange={(e) => {
-                        setPrompt(e.target.value);
-                        if (briefOverride !== null) setBriefOverride(null);
+                  <div className="relative">
+                    {matchingSlashCommands.length > 0 && (
+                      <div
+                        role="listbox"
+                        aria-label="Slash commands"
+                        className="absolute bottom-full left-0 right-0 mb-2 max-h-64 overflow-y-auto rounded-xl border border-hairline bg-panel shadow-xl p-1.5 z-30"
+                      >
+                        <div className="px-2 py-1 flex items-center justify-between text-[10px] font-medium uppercase tracking-wider text-ink-muted">
+                          <span>Run tools or open inside Chat</span>
+                          <span className="font-mono normal-case">↑↓ Enter Esc</span>
+                        </div>
+                        {matchingSlashCommands.map((item, idx) => {
+                          const active = idx === slashMenuIndex % matchingSlashCommands.length;
+                          const alreadyOn =
+                            item.toolId ? selectedChatTools.includes(item.toolId) : false;
+                          return (
+                            <button
+                              key={item.command}
+                              type="button"
+                              role="option"
+                              aria-selected={active}
+                              onMouseEnter={() => setSlashMenuIndex(idx)}
+                              onClick={() => handleApplySlashCommand(item)}
+                              className={`w-full px-2.5 py-2 rounded-lg text-left flex items-center justify-between gap-3 transition-colors ${
+                                active ? 'bg-subtle text-ink' : 'text-ink-secondary hover:bg-subtle/60'
+                              }`}
+                            >
+                              <div className="min-w-0 flex items-center gap-2.5">
+                                <span className="font-mono text-[11px] font-semibold text-[#2554E8] dark:text-[#5687FF] shrink-0">
+                                  {item.command}
+                                </span>
+                                <span className="text-xs font-medium text-ink truncate">
+                                  {item.label}
+                                </span>
+                                <span className="hidden sm:inline text-[11px] text-ink-muted truncate">
+                                  {item.description}
+                                </span>
+                              </div>
+                              <span className="text-[10px] font-mono text-ink-muted shrink-0">
+                                {alreadyOn
+                                  ? 'ON'
+                                  : item.kind === 'tool'
+                                    ? 'Toggle'
+                                    : item.kind === 'workbench'
+                                      ? 'Open pane'
+                                      : 'Action'}
+                              </span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        void runAgent();
                       }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter' && !e.shiftKey) {
-                          e.preventDefault();
-                          void runAgent();
-                        }
-                      }}
-                      placeholder="Type even a short command (e.g., “poster for bake sale”, “monthly budget sheet”)…"
-                      aria-label="Task prompt"
-                      className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1.5"
-                    />
+                      className="flex flex-col gap-2 rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#11141B] p-3 shadow-sm focus-within:ring-2 focus-within:ring-blue-500/30 focus-within:border-blue-500 transition-shadow"
+                    >
+                      <textarea
+                        rows={2}
+                        value={prompt}
+                        onChange={(e) => {
+                          setPrompt(e.target.value);
+                          setSlashMenuDismissed(false);
+                          setSlashMenuIndex(0);
+                          if (briefOverride !== null) setBriefOverride(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (matchingSlashCommands.length > 0) {
+                            if (e.key === 'ArrowDown') {
+                              e.preventDefault();
+                              setSlashMenuIndex((i) => (i + 1) % matchingSlashCommands.length);
+                              return;
+                            }
+                            if (e.key === 'ArrowUp') {
+                              e.preventDefault();
+                              setSlashMenuIndex(
+                                (i) =>
+                                  (i - 1 + matchingSlashCommands.length) %
+                                  matchingSlashCommands.length
+                              );
+                              return;
+                            }
+                            if (e.key === 'Escape') {
+                              e.preventDefault();
+                              setSlashMenuDismissed(true);
+                              return;
+                            }
+                            if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey) {
+                              e.preventDefault();
+                              handleApplySlashCommand(
+                                matchingSlashCommands[slashMenuIndex % matchingSlashCommands.length]
+                              );
+                              return;
+                            }
+                          }
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void runAgent();
+                          }
+                        }}
+                        placeholder="Ask anything, toggle tools above, or type / to combine engines…"
+                        aria-label="Task prompt"
+                        className="w-full resize-none bg-transparent text-sm text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none px-1.5"
+                      />
                     <div className="flex items-center justify-between gap-2">
                       <div className="flex items-center gap-1">
                         <input
@@ -2866,21 +3905,43 @@ export default function App() {
                       )}
                     </div>
                   </form>
+                  </div>
                 </div>
               </div>
 
-              {/* Right Auto-Rendered Deliverable Panel (Desktop always visible; Mobile/Tablet overlay) */}
+              {/* Right Live Embedded Workbench inside Chat (Files, Browser, 3D CAD, Swarm, Code, Design, Apps, Settings) */}
               <div
                 className={`${
                   mobilePreviewOpen ? 'fixed inset-0 z-40 flex' : 'hidden'
-                } xl:static xl:flex flex-1 min-w-0 flex-col bg-white dark:bg-zinc-950`}
+                } xl:static xl:flex flex-1 min-w-0 flex-col bg-panel`}
               >
-                <ArtifactPanel
-                  artifacts={activeTask?.artifacts ?? []}
-                  selectedId={selectedArtifactId}
-                  onSelect={(id) => setSelectedArtifactId(id)}
+                <ChatWorkbenchPane
+                  activeTab={workbenchTab}
+                  onTabChange={setWorkbenchTab}
                   onCloseMobile={() => setMobilePreviewOpen(false)}
+                  expanded={workbenchExpanded}
+                  onToggleExpand={() => setWorkbenchExpanded((e) => !e)}
+                  engineLabel={engineLabel}
+                  artifacts={activeTask?.artifacts ?? []}
+                  selectedArtifactId={selectedArtifactId}
+                  onSelectArtifact={(id) => setSelectedArtifactId(id)}
                   onImageRendered={handleImageRendered}
+                  browserDeepLink={browserDeepLink}
+                  browserBookmarks={browserBookmarks}
+                  onToggleBookmark={handleToggleBrowserBookmark}
+                  scultaDeepLink={scultaDeepLink}
+                  savedScultaModels={savedScultaModels}
+                  onSaveScultaModel={handleSaveScultaModel}
+                  onDeleteScultaModel={handleDeleteScultaModel}
+                  onRunModelPrompt={runModelPrompt}
+                  onSendToChat={handleSendSynthesisToWorkspace}
+                  onSaveArtifact={handleSaveDesignArtifact}
+                  onUseStarterPrompt={handleUseStarterPrompt}
+                  extensionsProps={extensionsViewProps}
+                  settingsProps={settingsRoomBaseProps}
+                  suiteProps={suiteViewProps}
+                  settingsTab={settingsTab}
+                  onSettingsTabChange={setSettingsTab}
                 />
               </div>
             </div>
@@ -2907,6 +3968,65 @@ export default function App() {
         targetUrl={buildDirectAppUrl('whatsapp', '', replyQrText ?? '')}
         messagePreview={replyQrText ?? undefined}
         hint="Real scannable QR code — zero API key required."
+      />
+      {/* Mobile Bottom 5-Room Navigation Bar */}
+      <nav
+        aria-label="Mobile room navigation"
+        className="lg:hidden h-14 px-2 border-t border-hairline bg-rail flex items-center justify-around shrink-0"
+      >
+        {(
+          [
+            { id: 'hub', label: 'Home', icon: LayoutGrid, active: view === 'hub' },
+            { id: 'workspace', label: 'Chat', icon: MessageSquare, active: view === 'workspace' },
+            { id: 'studios', label: 'Studios', icon: Boxes, active: isStudioView },
+            { id: 'extensions', label: 'Connect', icon: Blocks, active: view === 'extensions' },
+            { id: 'settings', label: 'Settings', icon: SlidersHorizontal, active: view === 'settings' },
+          ] as const
+        ).map((room) => {
+          const Icon = room.icon;
+          return (
+            <button
+              key={room.id}
+              type="button"
+              onClick={() => {
+                if (room.id === 'studios') setView(lastStudioView);
+                else setView(room.id);
+              }}
+              className={`flex-1 py-1.5 rounded-lg flex flex-col items-center justify-center gap-0.5 text-[10px] font-medium transition-colors ${
+                room.active
+                  ? 'text-[#2554E8] dark:text-[#5687FF]'
+                  : 'text-ink-secondary'
+              }`}
+            >
+              <Icon className="w-[18px] h-[18px]" />
+              <span>{room.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* Hidden JSON Backup Importer */}
+      <input
+        ref={backupFileInputRef}
+        type="file"
+        accept="application/json,.json"
+        className="hidden"
+        onChange={handleImportBackupFile}
+      />
+
+      {/* Global Command Palette (Cmd/Ctrl + K) */}
+      <CommandPaletteModal
+        open={commandPaletteOpen}
+        darkMode={darkMode}
+        tasks={tasks}
+        onClose={() => setCommandPaletteOpen(false)}
+        onNavigate={navigateToRoom}
+        onNewTask={handleNewTask}
+        onSelectTask={handleSelectTask}
+        onOpenConnectModel={() => setConnectorOpen(true)}
+        onToggleTheme={() => setDarkMode((d) => !d)}
+        onExportBackup={handleExportBackup}
+        onTriggerImportBackup={handleTriggerImportBackup}
       />
     </div>
   );

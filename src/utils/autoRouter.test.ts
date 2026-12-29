@@ -140,4 +140,30 @@ describe('autoRouter (zero-config tool, skill & API picker)', () => {
     });
     assert.equal(clampedHigh.recommendedAgentCount, 100);
   });
+
+  it('auto-routes Agent Browser URLs and Sculta 3D CAD tasks right from chat', () => {
+    const browse = planAutoRoute('Read https://news.ycombinator.com and summarize the top stories', {
+      skills: DEFAULT_AGENT_SKILLS,
+    });
+    assert.equal(browse.browserUrl, 'https://news.ycombinator.com');
+    assert.equal(browse.suggestedStudio, 'browser');
+    assert.match(browse.summary, /Agent Browser/);
+
+    const hostBrowse = planAutoRoute('Browse example.com for me', {
+      skills: DEFAULT_AGENT_SKILLS,
+    });
+    assert.equal(hostBrowse.browserUrl, 'https://example.com');
+
+    const localBlocked = planAutoRoute('Open http://127.0.0.1:8080/admin', {
+      skills: DEFAULT_AGENT_SKILLS,
+    });
+    assert.equal(localBlocked.browserUrl, null);
+
+    const sculta = planAutoRoute('Design a 3D beveled flange with center bore for STL export', {
+      skills: DEFAULT_AGENT_SKILLS,
+    });
+    assert.equal(sculta.shouldRunSculta, true);
+    assert.equal(sculta.suggestedStudio, 'sculta');
+    assert.match(sculta.summary, /Sculta 3D/);
+  });
 });

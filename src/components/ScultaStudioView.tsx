@@ -1,7 +1,8 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
+  BookmarkPlus,
   BookOpen,
   Box,
   Check,
@@ -9,11 +10,19 @@ import {
   Copy,
   Download,
   FileCode2,
+  Layers,
   Loader2,
   Play,
   Sparkles,
+  Trash2,
   X,
 } from 'lucide-react';
+import {
+  SCULTA_MULTI_ASSEMBLIES,
+  SCULTA_SINGLE_PRESETS,
+  type ScultaSavedModel,
+  type ScultaTemplateItem,
+} from '../data/scultaAssemblies';
 
 interface ScultaPartInvariants {
   verts: number;
@@ -53,72 +62,13 @@ interface ScultaEvalResponse {
 
 export interface ScultaStudioViewProps {
   activeModelLabel: string;
+  initialScript?: { code: string; scene: boolean; nonce: number } | null;
+  savedModels: ScultaSavedModel[];
+  onSaveModel: (model: { name: string; code: string; scene: boolean }) => void;
+  onDeleteModel: (id: string) => void;
   onRunModelPrompt: (systemPrompt: string, userPrompt: string) => Promise<string>;
   onSendToWorkspace: (title: string, markdown: string) => void;
 }
-
-const PRESETS: Array<{ id: string; label: string; note: string; code: string }> = [
-  {
-    id: 'flange',
-    label: 'Steel Flange',
-    note: 'Beveled bracket with bore',
-    code: `units("mm")
-flange = box(80, 40, 8)
-  | cut(cyl(10, 20))
-  | bevel(vertical, 2.5)
-  | mat("steel", color=(0.55, 0.68, 0.85), metallic=0.9, roughness=0.25)`,
-  },
-  {
-    id: 'gear',
-    label: 'Spur Gear',
-    note: '18-tooth brass gear',
-    code: `units("mm")
-drive_gear = gear(18, module=2.0, h=10, bore=6)
-  | mat("brass", color=(0.86, 0.68, 0.30), metallic=0.88, roughness=0.28)`,
-  },
-  {
-    id: 'bolt',
-    label: 'Threaded Bolt',
-    note: 'Hex head + helical thread',
-    code: `units("mm")
-head = cyl(10, 6, segs=6, z0=20.5)
-shaft = thread(4.2, 5.2, 1.8, 12, segs=28)
-bolt = shaft
-  | add(head)
-  | mat("chrome", color=(0.78, 0.82, 0.88), metallic=0.95, roughness=0.18)`,
-  },
-  {
-    id: 'hex-nut',
-    label: 'Hex Nut',
-    note: 'Titanium chamfered nut',
-    code: `units("mm")
-nut = cyl(14, 10, segs=6)
-  | cut(cyl(7, 20, segs=32))
-  | bevel(top_rim, 0.8)
-  | mat("titanium", color=(0.68, 0.72, 0.78), metallic=0.92, roughness=0.22)`,
-  },
-  {
-    id: 'housing',
-    label: 'Pipe Housing',
-    note: 'Anodized cylindrical sleeve',
-    code: `units("mm")
-housing = pipe(28, 19, 36, segs=40)
-  | bevel(top_rim, 1.8)
-  | bevel(bottom_rim, 1.8)
-  | mat("anodized", color=(0.18, 0.45, 0.85), metallic=0.75, roughness=0.32)`,
-  },
-  {
-    id: 'stand',
-    label: 'Desk Stand',
-    note: 'Two-part union bracket',
-    code: `units("mm")
-base = box(70, 50, 6) | bevel(vertical, 3)
-back = box(70, 6, 55, at=(0, -18, 25)) | bevel(top_rim, 2)
-stand = base
-  | add(back)
-  | mat("slate", color=(0.24, 0.28, 0.36), metallic=0.2, roughness=0.55)`,
-  },
-];
 
 const VIEWS = ['quad', 'iso', 'front', 'top', 'right'] as const;
 const MODES = ['shaded', 'wire', 'section', 'scale'] as const;
@@ -126,13 +76,19 @@ const EXPORT_FORMATS = ['glb', 'step', '3mf', 'stl', 'obj', 'svg', 'png'] as con
 
 export function ScultaStudioView({
   activeModelLabel,
+  initialScript,
+  savedModels,
+  onSaveModel,
+  onDeleteModel,
   onRunModelPrompt,
   onSendToWorkspace,
 }: ScultaStudioViewProps) {
-  const [selectedPreset, setSelectedPreset] = useState<string>(PRESETS[0].id);
-  const [code, setCode] = useState<string>(PRESETS[0].code);
+  const [galleryTab, setGalleryTab] = useState<'single' | 'assembly' | 'saved'>('assembly');
+  const [selectedId, setSelectedId] = useState<string>(SCULTA_MULTI_ASSEMBLIES[1].id);
+  const [selectedLabel, setSelectedLabel] = useState<string>(SCULTA_MULTI_ASSEMBLIES[1].label);
+  const [code, setCode] = useState<string>(initialScript?.code || SCULTA_MULTI_ASSEMBLIES[1].code);
   const [strict, setStrict] = useState<boolean>(true);
-  const [sceneMode, setSceneMode] = useState<boolean>(false);
+  const [sceneMode, setSceneMode] = useState<boolean>(initialScript?.scene ?? true);
   const [view, setView] = useState<(typeof VIEWS)[number]>('quad');
   const [renderMode, setRenderMode] = useState<(typeof MODES)[number]>('shaded');
   const [previewKind, setPreviewKind] = useState<'png' | 'svg'>('png');
@@ -142,12 +98,14 @@ export function ScultaStudioView({
   const [result, setResult] = useState<ScultaEvalResponse | null>(null);
   const [exporting, setExporting] = useState<string | null>(null);
   const [copied, setCopied] = useState<boolean>(false);
+  const [saveOpen, setSaveOpen] = useState<boolean>(false);
+  const [saveName, setSaveName] = useState<string>('');
 
   // AI prompt-to-Sculta-Pipe generator
   const [aiPrompt, setAiPrompt] = useState('');
   const [aiLoading, setAiLoading] = useState(false);
 
-  // Live Sculta spec modal/drawer
+  // Live Sculta spec drawer
   const [specOpen, setSpecOpen] = useState(false);
   const [specText, setSpecText] = useState<string>('');
 
@@ -183,11 +141,32 @@ export function ScultaStudioView({
     }
   };
 
-  // Evaluate initial steel flange automatically on mount.
   useEffect(() => {
-    void runSculta(PRESETS[0].code, { view: 'quad', mode: 'shaded', strict: true, scene: false });
+    if (initialScript?.code) {
+      setSelectedId('from-chat');
+      setSelectedLabel('Generated in Chat');
+      setCode(initialScript.code);
+      setSceneMode(initialScript.scene);
+      void runSculta(initialScript.code, { scene: initialScript.scene, strict: true });
+      return;
+    }
+    void runSculta(SCULTA_MULTI_ASSEMBLIES[1].code, {
+      view: 'quad',
+      mode: 'shaded',
+      strict: true,
+      scene: true,
+    });
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [initialScript?.nonce]);
+
+  const loadTemplate = (tpl: ScultaTemplateItem) => {
+    const isScene = tpl.category === 'assembly';
+    setSelectedId(tpl.id);
+    setSelectedLabel(tpl.label);
+    setCode(tpl.code);
+    setSceneMode(isScene);
+    void runSculta(tpl.code, { scene: isScene, view, mode: renderMode, strict });
+  };
 
   const loadSpec = async (): Promise<string> => {
     if (specText) return specText;
@@ -213,8 +192,8 @@ export function ScultaStudioView({
     try {
       const spec = await loadSpec();
       const rawReply = await onRunModelPrompt(
-        `You are an expert 3D CAD engineer writing Sculta-Pipe scripts for the pure-Rust sculta-3d engine.\nReturn ONLY valid executable Sculta-Pipe code (no markdown fences, no commentary). Always start with units("mm") and produce a watertight solid with mat(...) color.\n\nReference spec:\n${spec.slice(0, 6000)}`,
-        `Create a watertight 3D CAD model for: ${prompt}`
+        `You are an expert 3D CAD engineer writing Sculta-Pipe scripts for the pure-Rust sculta-3d engine.\nReturn ONLY valid executable Sculta-Pipe code (no markdown fences, no commentary). Always start with units("mm") and produce watertight solids with mat(...) color.\n\nReference spec:\n${spec.slice(0, 6000)}`,
+        `Create a watertight 3D CAD model or assembly for: ${prompt}`
       );
       const cleaned = rawReply
         .replace(/^```[a-z0-9_-]*\s*/i, '')
@@ -224,10 +203,15 @@ export function ScultaStudioView({
         setError('AI did not return Sculta-Pipe code. Try rephrasing your part description.');
         return;
       }
-      setSelectedPreset('');
+      const wantsMultiPart = /\b(assembly|kit|pair|frame|set|multi|parts|mount|cubesat|organizer)\b/i.test(
+        prompt
+      );
+      setSelectedId('ai-custom');
+      setSelectedLabel(prompt.slice(0, 32));
       setCode(cleaned);
+      setSceneMode(wantsMultiPart);
       setAiPrompt('');
-      await runSculta(cleaned);
+      await runSculta(cleaned, { scene: wantsMultiPart });
     } catch (err) {
       setError(err instanceof Error ? err.message : 'AI generation failed.');
     } finally {
@@ -239,6 +223,7 @@ export function ScultaStudioView({
     setExporting(format);
     setError(null);
     try {
+      const slug = selectedLabel.toLowerCase().replace(/[^a-z0-9]+/g, '-').slice(0, 40) || 'sculta-model';
       const res = await fetch('/api/sculta/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -247,7 +232,7 @@ export function ScultaStudioView({
           format,
           strict,
           scene: sceneMode,
-          filename: selectedPreset || 'sculta-model',
+          filename: slug,
         }),
       });
       if (!res.ok) {
@@ -259,7 +244,7 @@ export function ScultaStudioView({
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      a.download = `${selectedPreset || 'sculta-model'}.${format}`;
+      a.download = `${slug}.${format}`;
       a.click();
       URL.revokeObjectURL(url);
     } catch (err) {
@@ -279,8 +264,35 @@ export function ScultaStudioView({
     }
   };
 
-  const primaryPartEntry = result ? Object.entries(result.observation.parts)[0] : null;
-  const primaryPart = primaryPartEntry?.[1] ?? null;
+  const summaryStats = useMemo(() => {
+    if (!result) return null;
+    const entries = Object.entries(result.observation.parts);
+    if (!entries.length) return null;
+    let totalVerts = 0;
+    let totalFaces = 0;
+    let totalTris = 0;
+    let totalVolume = 0;
+    let allWatertight = true;
+    for (const [, p] of entries) {
+      totalVerts += p.verts;
+      totalFaces += p.faces;
+      totalTris += p.tris;
+      totalVolume += p.volume;
+      if (!p.watertight) allWatertight = false;
+    }
+    const primary = entries[0][1];
+    return {
+      partsCount: entries.length,
+      allWatertight,
+      totalVerts,
+      totalFaces,
+      totalTris,
+      totalVolume,
+      primarySize: primary.size,
+      tags: primary.tags,
+      partNames: entries.map(([name]) => name),
+    };
+  }, [result]);
 
   return (
     <div className="h-full flex flex-col bg-[#f6f7f9] dark:bg-[#090b10] min-h-0">
@@ -295,12 +307,23 @@ export function ScultaStudioView({
               Sculta 3D Studio
             </h2>
             <p className="text-xs text-zinc-500 dark:text-zinc-400 truncate">
-              Built-in pure-Rust WASM CAD engine · Watertight geometry · GLB, STEP, 3MF, STL, OBJ, SVG
+              Built-in Rust WASM CAD · Multi-part assemblies · Watertight GLB, STEP, 3MF, STL, OBJ, SVG
             </p>
           </div>
         </div>
 
         <div className="flex items-center gap-2 flex-wrap">
+          <button
+            type="button"
+            onClick={() => {
+              setSaveName(selectedLabel === 'Generated in Chat' ? '' : selectedLabel);
+              setSaveOpen((o) => !o);
+            }}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800"
+          >
+            <BookmarkPlus className="w-3.5 h-3.5" />
+            Save
+          </button>
           <button
             type="button"
             onClick={() => {
@@ -316,7 +339,7 @@ export function ScultaStudioView({
             type="button"
             onClick={() =>
               onSendToWorkspace(
-                `Sculta 3D: ${PRESETS.find((p) => p.id === selectedPreset)?.label || 'Custom CAD Part'}`,
+                `Sculta 3D: ${selectedLabel}`,
                 `# Sculta 3D CAD Model (Rust WASM)\n\n\`\`\`sculta\n${code}\n\`\`\`\n\n${result ? `\`\`\`text\n${result.observation.text}\n\`\`\`` : ''}`
               )
             }
@@ -328,9 +351,46 @@ export function ScultaStudioView({
         </div>
       </div>
 
+      {/* Inline Save Model Bar */}
+      {saveOpen && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!saveName.trim()) return;
+            onSaveModel({ name: saveName.trim(), code, scene: sceneMode });
+            setSelectedLabel(saveName.trim());
+            setSaveOpen(false);
+            setGalleryTab('saved');
+          }}
+          className="px-4 sm:px-6 py-2.5 bg-blue-50/60 dark:bg-blue-950/25 border-b border-blue-200/70 dark:border-blue-900/50 flex items-center gap-2 shrink-0"
+        >
+          <input
+            type="text"
+            value={saveName}
+            onChange={(e) => setSaveName(e.target.value)}
+            placeholder="Name this 3D model to save locally..."
+            className="flex-1 max-w-sm px-3 py-1.5 text-xs rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:border-blue-500"
+          />
+          <button
+            type="submit"
+            disabled={!saveName.trim()}
+            className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-40"
+          >
+            Save to Browser
+          </button>
+          <button
+            type="button"
+            onClick={() => setSaveOpen(false)}
+            className="px-2 py-1.5 text-xs text-zinc-500 hover:text-zinc-900 dark:hover:text-zinc-100"
+          >
+            Cancel
+          </button>
+        </form>
+      )}
+
       {/* Main Split Workspace */}
       <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
-        {/* Left: AI Prompt + Presets + Sculta-Pipe Editor */}
+        {/* Left: AI Prompt + Gallery (Single / Multi-Part Assemblies / Saved) + Code Editor */}
         <div className="lg:w-[440px] xl:w-[480px] shrink-0 border-b lg:border-b-0 lg:border-r border-zinc-200/80 dark:border-zinc-800/80 bg-white dark:bg-[#0D1016] flex flex-col min-h-0">
           {/* AI Text-to-CAD Input */}
           <form
@@ -340,9 +400,9 @@ export function ScultaStudioView({
             <div className="flex items-center justify-between text-xs">
               <span className="font-semibold text-zinc-800 dark:text-zinc-200 inline-flex items-center gap-1.5">
                 <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
-                Describe a 3D part for AI
+                Describe a 3D part or assembly
               </span>
-              <span className="text-[11px] text-zinc-400 truncate max-w-[140px]">
+              <span className="text-[11px] text-zinc-400 truncate max-w-[130px]">
                 {activeModelLabel}
               </span>
             </div>
@@ -364,34 +424,134 @@ export function ScultaStudioView({
             </div>
           </form>
 
-          {/* Presets */}
-          <div className="px-4 py-3 border-b border-zinc-200/80 dark:border-zinc-800/80 shrink-0">
-            <div className="text-[11px] font-medium text-zinc-500 uppercase tracking-wide mb-2">
-              Watertight Presets
+          {/* Gallery Tabs: Multi-Part Assemblies | Single Parts | Saved */}
+          <div className="px-4 py-3 border-b border-zinc-200/80 dark:border-zinc-800/80 space-y-2.5 shrink-0">
+            <div className="grid grid-cols-3 gap-1 bg-zinc-100 dark:bg-zinc-900 p-0.5 rounded-lg">
+              {(
+                [
+                  { id: 'assembly' as const, label: `Assemblies (${SCULTA_MULTI_ASSEMBLIES.length})` },
+                  { id: 'single' as const, label: `Parts (${SCULTA_SINGLE_PRESETS.length})` },
+                  { id: 'saved' as const, label: `Saved (${savedModels.length})` },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => setGalleryTab(tab.id)}
+                  className={`py-1 text-[11px] font-medium rounded-md transition-colors whitespace-nowrap ${
+                    galleryTab === tab.id
+                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100 shadow-2xs'
+                      : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
             </div>
-            <div className="flex flex-wrap gap-1.5">
-              {PRESETS.map((preset) => {
-                const active = selectedPreset === preset.id;
-                return (
-                  <button
-                    key={preset.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedPreset(preset.id);
-                      setCode(preset.code);
-                      void runSculta(preset.code);
-                    }}
-                    className={`px-2.5 py-1 text-xs font-medium rounded-lg border transition-colors ${
-                      active
-                        ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100'
-                        : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:border-blue-400 dark:hover:border-blue-600'
-                    }`}
-                  >
-                    {preset.label}
-                  </button>
-                );
-              })}
-            </div>
+
+            {galleryTab === 'assembly' && (
+              <div className="grid grid-cols-2 gap-1.5">
+                {SCULTA_MULTI_ASSEMBLIES.map((tpl) => {
+                  const active = selectedId === tpl.id;
+                  return (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => loadTemplate(tpl)}
+                      className={`text-left p-2.5 rounded-xl border transition-all ${
+                        active
+                          ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100'
+                          : 'bg-zinc-50 dark:bg-zinc-900/70 text-zinc-800 dark:text-zinc-200 border-zinc-200 dark:border-zinc-800 hover:border-blue-400 dark:hover:border-blue-600'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="text-xs font-semibold truncate">{tpl.label}</span>
+                        <span
+                          className={`text-[10px] font-mono shrink-0 ${
+                            active ? 'text-zinc-300 dark:text-zinc-600' : 'text-zinc-400'
+                          }`}
+                        >
+                          {tpl.partsCount}p
+                        </span>
+                      </div>
+                      <div
+                        className={`text-[10px] mt-0.5 truncate ${
+                          active ? 'text-zinc-300 dark:text-zinc-600' : 'text-zinc-500'
+                        }`}
+                      >
+                        {tpl.tag}
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {galleryTab === 'single' && (
+              <div className="flex flex-wrap gap-1.5">
+                {SCULTA_SINGLE_PRESETS.map((preset) => {
+                  const active = selectedId === preset.id;
+                  return (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => loadTemplate(preset)}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                        active
+                          ? 'bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 border-zinc-900 dark:border-zinc-100'
+                          : 'bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300 border-zinc-200 dark:border-zinc-800 hover:border-blue-400 dark:hover:border-blue-600'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {galleryTab === 'saved' && (
+              <div className="space-y-1.5 max-h-[140px] overflow-y-auto pr-0.5">
+                {savedModels.length === 0 ? (
+                  <div className="text-xs text-zinc-500 py-3 text-center">
+                    No saved models yet. Click <strong>Save</strong> above to keep custom scripts locally.
+                  </div>
+                ) : (
+                  savedModels.map((m) => (
+                    <div
+                      key={m.id}
+                      className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg bg-zinc-50 dark:bg-zinc-900/70 border border-zinc-200 dark:border-zinc-800"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedId(m.id);
+                          setSelectedLabel(m.name);
+                          setCode(m.code);
+                          setSceneMode(m.scene);
+                          void runSculta(m.code, { scene: m.scene });
+                        }}
+                        className="flex-1 min-w-0 text-left"
+                      >
+                        <div className="text-xs font-medium text-zinc-900 dark:text-zinc-100 truncate">
+                          {m.name}
+                        </div>
+                        <div className="text-[10px] text-zinc-500">
+                          {m.scene ? 'Multi-part scene' : 'Single part'}
+                        </div>
+                      </button>
+                      <button
+                        type="button"
+                        aria-label={`Delete saved model ${m.name}`}
+                        onClick={() => onDeleteModel(m.id)}
+                        className="p-1 text-zinc-400 hover:text-red-600 rounded"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                  ))
+                )}
+              </div>
+            )}
           </div>
 
           {/* Code Editor */}
@@ -415,7 +575,7 @@ export function ScultaStudioView({
               onChange={(e) => setCode(e.target.value)}
               spellCheck={false}
               aria-label="Sculta-Pipe code editor"
-              className="flex-1 min-h-[180px] w-full p-4 bg-zinc-50 dark:bg-[#090B10] text-xs font-mono text-zinc-900 dark:text-zinc-100 leading-relaxed focus:outline-none resize-none"
+              className="flex-1 min-h-[160px] w-full p-4 bg-zinc-50 dark:bg-[#090B10] text-xs font-mono text-zinc-900 dark:text-zinc-100 leading-relaxed focus:outline-none resize-none"
             />
             <div className="px-4 py-3 border-t border-zinc-200/80 dark:border-zinc-800/80 flex items-center justify-between gap-2 shrink-0 bg-white dark:bg-[#11141B]">
               <div className="flex items-center gap-3 text-xs text-zinc-600 dark:text-zinc-400">
@@ -559,17 +719,23 @@ export function ScultaStudioView({
           </div>
 
           {/* Geometry Metrics & Export Bar */}
-          {primaryPart && result && (
+          {summaryStats && result && (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               <div className="p-4 rounded-2xl bg-white dark:bg-[#11141B] border border-zinc-200/85 dark:border-zinc-800/85 space-y-3">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5">
+                  <span className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 inline-flex items-center gap-1.5 whitespace-nowrap">
                     <CheckCircle2
-                      className={`w-4 h-4 ${
-                        primaryPart.watertight ? 'text-emerald-600' : 'text-amber-500'
+                      className={`w-4 h-4 shrink-0 ${
+                        summaryStats.allWatertight ? 'text-emerald-600' : 'text-amber-500'
                       }`}
                     />
-                    {primaryPart.watertight ? 'Watertight Manifold' : 'Check Manifold'}
+                    {summaryStats.allWatertight ? 'Watertight Manifold' : 'Check Manifold'}
+                    {summaryStats.partsCount > 1 && (
+                      <span className="inline-flex items-center gap-1 text-[11px] font-mono text-zinc-500 ml-1 whitespace-nowrap">
+                        <Layers className="w-3 h-3 shrink-0" />
+                        {summaryStats.partsCount} parts
+                      </span>
+                    )}
                   </span>
                   <span className="text-[11px] font-mono text-zinc-500">
                     {result.observation.elapsed_ms.toFixed(1)} ms
@@ -577,14 +743,14 @@ export function ScultaStudioView({
                 </div>
                 <dl className="grid grid-cols-3 gap-2 text-xs">
                   {[
-                    ['Vertices', primaryPart.verts.toLocaleString()],
-                    ['Faces', primaryPart.faces.toLocaleString()],
-                    ['Triangles', primaryPart.tris.toLocaleString()],
-                    ['Volume', primaryPart.volume.toFixed(1)],
-                    ['Surface', primaryPart.surface_area.toFixed(1)],
+                    ['Vertices', summaryStats.totalVerts.toLocaleString()],
+                    ['Faces', summaryStats.totalFaces.toLocaleString()],
+                    ['Triangles', summaryStats.totalTris.toLocaleString()],
+                    ['Volume', summaryStats.totalVolume.toFixed(1)],
+                    ['Parts', String(summaryStats.partsCount)],
                     [
-                      'Size',
-                      `${primaryPart.size[0].toFixed(0)}×${primaryPart.size[1].toFixed(0)}×${primaryPart.size[2].toFixed(0)}`,
+                      'Primary Size',
+                      `${summaryStats.primarySize[0].toFixed(0)}×${summaryStats.primarySize[1].toFixed(0)}×${summaryStats.primarySize[2].toFixed(0)}`,
                     ],
                   ].map(([k, v]) => (
                     <div key={k} className="p-2 rounded-lg bg-zinc-50 dark:bg-zinc-900/70">
@@ -595,14 +761,13 @@ export function ScultaStudioView({
                     </div>
                   ))}
                 </dl>
-                {Object.keys(primaryPart.tags).length > 0 && (
-                  <div className="text-[11px] text-zinc-500 font-mono truncate">
-                    Tags:{' '}
-                    {Object.entries(primaryPart.tags)
-                      .map(([k, v]) => `${k}(${v})`)
-                      .join(' · ')}
-                  </div>
-                )}
+                <div className="text-[11px] text-zinc-500 font-mono truncate">
+                  {summaryStats.partsCount > 1
+                    ? `Parts: ${summaryStats.partNames.join(', ')}`
+                    : `Tags: ${Object.entries(summaryStats.tags)
+                        .map(([k, v]) => `${k}(${v})`)
+                        .join(' · ')}`}
+                </div>
               </div>
 
               <div className="p-4 rounded-2xl bg-white dark:bg-[#11141B] border border-zinc-200/85 dark:border-zinc-800/85 space-y-3">

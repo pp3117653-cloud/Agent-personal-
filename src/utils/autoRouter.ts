@@ -40,8 +40,12 @@ export interface AutoRoutePlan {
   pairedApps: AutoPairedAppHint[];
   /** Automatically turn on grounded web search when recency/live facts are requested */
   shouldEnableWebSearch: boolean;
-  /** Optional one-click studio suggestion for heavy multi-agent or live code execution */
-  suggestedStudio: 'swarm' | 'sandbox' | null;
+  /** Optional one-click studio suggestion for heavy multi-agent or live execution */
+  suggestedStudio: 'swarm' | 'sandbox' | 'browser' | 'sculta' | null;
+  /** Safe public URL to fetch and analyze via Agent Browser right inside chat */
+  browserUrl: string | null;
+  /** Automatically compile a real watertight Sculta 3D CAD model right inside chat */
+  shouldRunSculta: boolean;
   /** Automatically chosen agent count (1 for simple fast turns, 2-100 for multi-agent tasks) */
   recommendedAgentCount: number;
   /** Plain-language reason for the chosen agent count */
@@ -526,6 +530,8 @@ export function planAutoRoute(rawText: string, ctx: AutoRouteContext): AutoRoute
       pairedApps: [],
       shouldEnableWebSearch: false,
       suggestedStudio: null,
+      browserUrl: null,
+      shouldRunSculta: false,
       recommendedAgentCount: 1,
       recommendedAgentReason: '1 agent (fast single pass)',
       summary: '',
@@ -537,13 +543,50 @@ export function planAutoRoute(rawText: string, ctx: AutoRouteContext): AutoRoute
   const pairedApps = detectPairedApps(text, ctx);
   const agentPlan = recommendAgentCount(text, ctx.attachmentCount ?? 0);
 
+  // Detect safe public URL to open automatically via Agent Browser inside chat
+  let browserUrl: string | null = null;
+  const directUrlMatch = text.match(/https?:\/\/[^\s)>"']+/i);
+  if (directUrlMatch) {
+    const check = validateExternalEndpointUrl(directUrlMatch[0].replace(/[.,;!?]+$/, ''));
+    if (check.valid && check.normalizedUrl) {
+      browserUrl = check.normalizedUrl;
+    }
+  } else {
+    const hostMatch = text.match(
+      /\b(?:browse|open|read|visit|inspect|summarize|scrape|check)\s+(?:the\s+(?:site|page|website)\s+)?([a-z0-9-]+(?:\.[a-z0-9-]+)*\.(?:com|org|net|io|dev|edu|gov|ai|app)(?:\/[^\s)>"']*)?)\b/i
+    );
+    if (hostMatch?.[1]) {
+      const check = validateExternalEndpointUrl(`https://${hostMatch[1].replace(/[.,;!?]+$/, '')}`);
+      if (check.valid && check.normalizedUrl) {
+        browserUrl = check.normalizedUrl;
+      }
+    }
+  }
+
+  // Detect 3D CAD / Sculta modeling requests to run live via sculta-3d WASM inside chat
+  const shouldRunSculta =
+    !browserUrl &&
+    /\b(sculta|3d\s+(?:[a-z0-9-]+\s+){0,2}(?:cad|model|part|bracket|flange|gear|bolt|nut|housing|enclosure|stand|mount|assembly|mesh|print|box|plate|pipe|shaft|wheel|frame|cubesat|organizer)|(?:make|build|design|create|generate|model)\s+(?:a|an|me\s+a)?\s*(?:watertight\s+|3d\s+|beveled\s+|threaded\s+|hollow\s+|hex\s+|meshing\s+|solar\s+|mini\s+){0,3}(?:flange|spur\s+gear|gear\s+pair|hex\s+nut|threaded\s+bolt|bearing\s+mount|cubesat|quadcopter\s+frame|motor\s+mount|phone\s+stand|desk\s+(?:stand|organizer)|pipe\s+housing|cad\s+part)|\.(?:glb|stl|step|3mf)\b|\b(?:export|print[- ]ready)\s+(?:stl|step|3mf|glb)\b|\b(?:stl|step|3mf|glb)\s+(?:export|file|mesh|model)\b)/i.test(
+      text
+    );
+
+  // Avoid duplicate raw proxy_get when Agent Browser is already reading the exact same URL
+  const filteredApiCalls = browserUrl
+    ? apiCalls.filter((c) => !(c.kind === 'proxy_get' && c.id === 'direct_url'))
+    : apiCalls;
+
   const shouldEnableWebSearch =
+    !shouldRunSculta &&
     /\b(latest|today|current|currently|recent|right now|news|2025|2026|2027|live|price|stock|score|weather|update|trending|who won|release date|search\s+the\s+web)\b/i.test(
       text
     );
 
-  let suggestedStudio: 'swarm' | 'sandbox' | null = null;
-  if (
+  let suggestedStudio: 'swarm' | 'sandbox' | 'browser' | 'sculta' | null = null;
+  if (shouldRunSculta) {
+    suggestedStudio = 'sculta';
+  } else if (browserUrl) {
+    suggestedStudio = 'browser';
+  } else if (
     /\b(run\s+(this\s+)?(js|javascript|python|code)|execute\s+(this\s+)?(js|javascript|python|code)|in\s+(the\s+)?sandbox|pyodide|quickjs)\b/i.test(
       text
     )
@@ -554,14 +597,24 @@ export function planAutoRoute(rawText: string, ctx: AutoRouteContext): AutoRoute
   }
 
   const parts: string[] = [];
-  if (agentPlan.count > 1) {
+  if (shouldRunSculta) {
+    parts.push('Sculta 3D (Rust WASM)');
+  }
+  if (browserUrl) {
+    try {
+      parts.push(`Agent Browser (${new URL(browserUrl).hostname.replace(/^www\./, '')})`);
+    } catch {
+      parts.push('Agent Browser');
+    }
+  }
+  if (agentPlan.count > 1 && !shouldRunSculta) {
     parts.push(`${agentPlan.count} agents`);
   }
-  for (const call of apiCalls) parts.push(call.label);
+  for (const call of filteredApiCalls) parts.push(call.label);
   for (const app of pairedApps) {
     parts.push(app.connected ? app.label : `${app.label} (connect)`);
   }
-  if (shouldEnableWebSearch && apiCalls.length === 0) {
+  if (shouldEnableWebSearch && filteredApiCalls.length === 0 && !browserUrl) {
     parts.push('Web Search');
   }
   for (const skill of matchedSkills.slice(0, 2)) {
@@ -573,12 +626,14 @@ export function planAutoRoute(rawText: string, ctx: AutoRouteContext): AutoRoute
   return {
     hasMatches,
     matchedSkills,
-    apiCalls,
+    apiCalls: filteredApiCalls,
     pairedApps,
     shouldEnableWebSearch,
     suggestedStudio,
-    recommendedAgentCount: agentPlan.count,
-    recommendedAgentReason: agentPlan.reason,
+    browserUrl,
+    shouldRunSculta,
+    recommendedAgentCount: shouldRunSculta ? 1 : agentPlan.count,
+    recommendedAgentReason: shouldRunSculta ? '1 agent + Sculta 3D engine' : agentPlan.reason,
     summary: hasMatches ? parts.join(' · ') : 'Direct AI reasoning',
   };
 }

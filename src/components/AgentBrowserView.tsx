@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
@@ -6,6 +6,7 @@ import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
+  Bookmark,
   Bot,
   Check,
   Code2,
@@ -42,6 +43,7 @@ import {
   type AgentSearchResult,
 } from '../utils/agentBrowser';
 import { isSafeHttpUrl } from '../utils/urlGuard';
+import type { BrowserBookmark } from '../utils/workspaceBackup';
 
 type BrowserViewMode = 'reader' | 'agent' | 'structure' | 'markdown';
 type CopilotTab = 'ask' | 'mission';
@@ -76,6 +78,9 @@ interface MissionLogEntry {
 
 export interface AgentBrowserViewProps {
   activeModelLabel: string;
+  initialUrl?: { url: string; nonce: number } | null;
+  bookmarks?: BrowserBookmark[];
+  onToggleBookmark?: (entry: { title: string; url: string }) => void;
   onRunModelPrompt: (systemPrompt: string, userPrompt: string) => Promise<string>;
   onSendToWorkspace: (title: string, markdown: string) => void;
 }
@@ -155,6 +160,9 @@ function getHostLabel(rawUrl: string): string {
 
 export function AgentBrowserView({
   activeModelLabel,
+  initialUrl,
+  bookmarks = [],
+  onToggleBookmark,
   onRunModelPrompt,
   onSendToWorkspace,
 }: AgentBrowserViewProps) {
@@ -190,6 +198,13 @@ export function AgentBrowserView({
   const patchTab = (tabId: string, updater: (prev: BrowserTab) => BrowserTab) => {
     setTabs((prev) => prev.map((t) => (t.id === tabId ? updater(t) : t)));
   };
+
+  useEffect(() => {
+    if (initialUrl?.url) {
+      void fetchPageIntoTab(activeTabId, initialUrl.url, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialUrl?.nonce]);
 
   const handleCopy = async (key: string, text: string) => {
     try {
@@ -775,6 +790,32 @@ export function AgentBrowserView({
                 Clean
               </span>
             )}
+            {onToggleBookmark && (
+              <button
+                type="button"
+                onClick={() =>
+                  onToggleBookmark({
+                    title: activeTab.snapshot!.title,
+                    url: activeTab.snapshot!.finalUrl,
+                  })
+                }
+                aria-label="Toggle bookmark"
+                className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-xs transition-colors ${
+                  bookmarks.some((b) => b.url === activeTab.snapshot!.finalUrl)
+                    ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300'
+                    : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 hover:bg-zinc-100 dark:hover:bg-zinc-800 text-zinc-700 dark:text-zinc-200'
+                }`}
+              >
+                <Bookmark
+                  className={`w-3 h-3 ${
+                    bookmarks.some((b) => b.url === activeTab.snapshot!.finalUrl)
+                      ? 'fill-current'
+                      : ''
+                  }`}
+                />
+                {bookmarks.some((b) => b.url === activeTab.snapshot!.finalUrl) ? 'Saved' : 'Save'}
+              </button>
+            )}
             <button
               type="button"
               onClick={() =>
@@ -832,6 +873,41 @@ export function AgentBrowserView({
                   interactive handles, prompt-injection scanning, and a live autonomous Co-Pilot.
                 </p>
               </div>
+
+              {bookmarks.length > 0 && (
+                <div className="space-y-2.5">
+                  <div className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                    <Bookmark className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    Saved Bookmarks ({bookmarks.length})
+                  </div>
+                  <div className="flex flex-wrap gap-2">
+                    {bookmarks.map((bm) => (
+                      <div
+                        key={bm.id}
+                        className="inline-flex items-center gap-1.5 pl-3 pr-1.5 py-1.5 rounded-lg bg-white dark:bg-[#11141B] border border-zinc-200/90 dark:border-zinc-800/90 text-xs"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => void fetchPageIntoTab(activeTab.id, bm.url, true)}
+                          className="font-medium text-zinc-800 dark:text-zinc-200 hover:text-blue-600 dark:hover:text-blue-400 max-w-[190px] truncate"
+                        >
+                          {bm.title}
+                        </button>
+                        {onToggleBookmark && (
+                          <button
+                            type="button"
+                            aria-label={`Remove bookmark ${bm.title}`}
+                            onClick={() => onToggleBookmark({ title: bm.title, url: bm.url })}
+                            className="p-0.5 text-zinc-400 hover:text-red-500 rounded"
+                          >
+                            <X className="w-3 h-3" />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
 
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
                 {QUICK_DESTINATIONS.map((dest) => (

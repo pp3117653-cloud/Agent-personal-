@@ -72,8 +72,27 @@ export interface AgentMessage {
   error?: string;
   modelLabel?: string;
   autoRouteSummary?: string;
-  suggestedStudio?: 'swarm' | 'sandbox';
+  suggestedStudio?: 'swarm' | 'sandbox' | 'browser' | 'sculta';
   autoSwarmReports?: Array<{ id: string; role: string; division: string; output: string }>;
+  autoBrowserSnapshot?: {
+    url: string;
+    title: string;
+    estimatedTokens: number;
+    tokenSavingsPct: number;
+    elementCount: number;
+    injectionCount: number;
+  };
+  autoScultaPreview?: {
+    code: string;
+    scene: boolean;
+    pngDataUrl: string;
+    watertight: boolean;
+    verts: number;
+    tris: number;
+    partsCount: number;
+    elapsedMs: number;
+    sizeLabel: string;
+  };
 }
 
 export interface AgentTask {
