@@ -6,6 +6,9 @@ import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
   return {
+    // Relative base so the built site works from the GitHub Pages
+    // project subpath (e.g. /Agent-personal-/) as well as locally.
+    base: './',
     plugins: [
       react(),
       tailwindcss(),
