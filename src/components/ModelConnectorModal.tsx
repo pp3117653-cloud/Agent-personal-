@@ -181,7 +181,7 @@ export function ModelConnectorModal({
         headers.Authorization = `Bearer ${cleanKey}`;
       }
 
-      if (draft.mode === 'custom-direct') {
+      const fetchModelsDirect = async () => {
         const modelsUrl = buildModelsListUrl(normalizedBaseUrl);
         let res = await fetch(modelsUrl, { method: 'GET', headers });
         if (!res.ok && res.status === 404) {
@@ -206,9 +206,13 @@ export function ModelConnectorModal({
           ok: models.length > 0,
           msg:
             models.length > 0
-              ? `Loaded ${models.length} local model${models.length === 1 ? '' : 's'}. Pick one below.`
+              ? `Loaded ${models.length} model${models.length === 1 ? '' : 's'} directly from provider. Pick one below.`
               : 'Connected, but no models were listed. Type your Model ID manually.',
         });
+      };
+
+      if (draft.mode === 'custom-direct') {
+        await fetchModelsDirect();
         return;
       }
 
@@ -220,6 +224,10 @@ export function ModelConnectorModal({
           headers,
         }),
       });
+      if (res.status === 404 || res.status === 405) {
+        await fetchModelsDirect();
+        return;
+      }
       const raw = await res.text();
       let data: { ok?: boolean; models?: string[]; message?: string; error?: string };
       try {
@@ -241,10 +249,12 @@ export function ModelConnectorModal({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to fetch models.';
-      if (draft.mode === 'custom-direct' && !looksLocal && /failed to fetch|networkerror/i.test(msg)) {
+      if (/failed to fetch|networkerror/i.test(msg)) {
         setTestResult({
           ok: false,
-          msg: 'Browser blocked direct access (CORS). Switch to "API Key Provider" above to relay public HTTPS APIs cleanly.',
+          msg: looksLocal
+            ? 'Could not reach your local model server. Make sure Ollama / LM Studio is running with CORS enabled.'
+            : 'Browser blocked direct CORS access to this API on a static host. Try a CORS-friendly endpoint (Gemini, OpenAI, OpenRouter, Groq, DeepSeek, Mistral) or open the full server app.',
         });
       } else {
         setTestResult({ ok: false, msg });
@@ -260,7 +270,24 @@ export function ModelConnectorModal({
     try {
       if (draft.mode === 'built-in') {
         const res = await fetch('/api/health');
-        const data = (await res.json()) as { ok?: boolean; builtInReady?: boolean };
+        if (res.status === 404 || res.status === 405) {
+          setTestResult({
+            ok: false,
+            msg: 'This copy is running on static hosting (like GitHub Pages) with no backend server for Built-in Engine. Switch to "API Key Provider" above and enter your Gemini, OpenAI, Groq, or OpenRouter key to run directly from your browser.',
+          });
+          return;
+        }
+        const rawHealth = await res.text();
+        let data: { ok?: boolean; builtInReady?: boolean } = {};
+        try {
+          data = JSON.parse(rawHealth) as typeof data;
+        } catch {
+          setTestResult({
+            ok: false,
+            msg: 'No backend server detected at /api/health (static hosting). Switch to "API Key Provider" above to connect directly from your browser.',
+          });
+          return;
+        }
         setTestResult({
           ok: Boolean(data.builtInReady),
           msg: data.builtInReady
@@ -281,9 +308,9 @@ export function ModelConnectorModal({
         headers.Authorization = `Bearer ${cleanKey}`;
       }
 
-      if (draft.mode === 'custom-direct') {
+      const testDirect = async (labelSuffix = '') => {
         const url = buildChatCompletionsUrl(normalizedBaseUrl);
-        const callLocal = (extra: Record<string, unknown>) =>
+        const callDirect = (extra: Record<string, unknown>) =>
           fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...headers },
@@ -293,16 +320,23 @@ export function ModelConnectorModal({
               ...extra,
             }),
           });
-        let res = await callLocal({ max_tokens: 16 });
+        let res = await callDirect({ max_tokens: 16 });
         let body = await res.text();
         if (!res.ok && res.status === 400 && /max_completion_tokens|unsupported.*max_tokens/i.test(body)) {
-          res = await callLocal({ max_completion_tokens: 64 });
+          res = await callDirect({ max_completion_tokens: 64 });
           body = await res.text();
         }
         if (!res.ok) {
           throw new Error(extractUpstreamErrorMessage(body, res.status));
         }
-        setTestResult({ ok: true, msg: `Connected directly to ${draft.modelName.trim()}.` });
+        setTestResult({
+          ok: true,
+          msg: `Connected directly to ${draft.modelName.trim()}${labelSuffix}.`,
+        });
+      };
+
+      if (draft.mode === 'custom-direct') {
+        await testDirect();
         return;
       }
 
@@ -315,6 +349,11 @@ export function ModelConnectorModal({
           headers,
         }),
       });
+      // Static hosts (like GitHub Pages) return HTTP 404/405 for POST /api/* — fall back to direct browser request.
+      if (res.status === 404 || res.status === 405) {
+        await testDirect(' (browser mode — no backend relay on this host)');
+        return;
+      }
       const raw = await res.text();
       let data: { ok?: boolean; message?: string; error?: string };
       try {
@@ -328,10 +367,12 @@ export function ModelConnectorModal({
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to reach model endpoint.';
-      if (draft.mode === 'custom-direct' && !looksLocal && /failed to fetch|networkerror/i.test(msg)) {
+      if (/failed to fetch|networkerror/i.test(msg)) {
         setTestResult({
           ok: false,
-          msg: 'Browser blocked direct access (CORS). Switch to "API Key Provider" above so the server relays this URL.',
+          msg: looksLocal
+            ? 'Could not reach your local model server. Make sure Ollama / LM Studio is running with CORS enabled.'
+            : 'Browser blocked direct CORS access on this static host (GitHub Pages has no relay server). Use a CORS-friendly provider (Gemini, OpenAI, OpenRouter, Groq, DeepSeek, Mistral) or open the full hosted server URL.',
         });
       } else {
         setTestResult({ ok: false, msg });

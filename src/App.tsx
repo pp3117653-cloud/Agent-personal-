@@ -1209,6 +1209,33 @@ export default function App() {
               : undefined,
         }),
       });
+      if (response.status === 404 || response.status === 405) {
+        if (modelConfig.mode !== 'custom-relay') {
+          throw new Error(
+            'This host is static (no backend server) so the Built-in Engine cannot run here. Switch to "API Key Provider" in Connect Model to call your model directly from the browser.'
+          );
+        }
+        const url = buildChatCompletionsUrl(modelConfig.baseUrl);
+        const directRes = await fetch(url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', ...headers },
+          signal,
+          body: JSON.stringify({
+            model: modelConfig.modelName.trim(),
+            messages: [
+              { role: 'system', content: systemInstruction },
+              { role: 'user', content: userPrompt },
+            ],
+            temperature: 0.35,
+          }),
+        });
+        if (!directRes.ok) {
+          const errText = await directRes.text();
+          throw new Error(`Provider error: ${extractUpstreamErrorMessage(errText, directRes.status)}`);
+        }
+        const directData = (await directRes.json()) as Record<string, unknown>;
+        return extractAssistantText(directData);
+      }
       const rawBody = await response.text();
       let data: { text?: string; error?: string } = {};
       try {
@@ -2260,6 +2287,48 @@ export default function App() {
                 : undefined,
           }),
         });
+        if (response.status === 404 || response.status === 405) {
+          if (modelConfig.mode !== 'custom-relay') {
+            throw new Error(
+              'This host is static (no backend server) so the Built-in Engine cannot run here. Switch to "API Key Provider" in Connect Model to call your model directly from the browser.'
+            );
+          }
+          const url = buildChatCompletionsUrl(modelConfig.baseUrl);
+          const formattedMessages = [
+            { role: 'system', content: systemPrompt },
+            ...msgs.map((m) =>
+              'images' in m && m.images && m.images.length > 0
+                ? {
+                    role: m.role,
+                    content: [
+                      { type: 'text', text: m.content },
+                      ...m.images.map((img) => ({ type: 'image_url', image_url: { url: img.dataUrl } })),
+                    ],
+                  }
+                : { role: m.role, content: m.content }
+            ),
+          ];
+          const directRes = await fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            signal: controller.signal,
+            body: JSON.stringify({
+              model: modelConfig.modelName.trim(),
+              messages: formattedMessages,
+              temperature: 0.4,
+            }),
+          });
+          if (!directRes.ok) {
+            const errText = await directRes.text();
+            throw new Error(`Provider error: ${extractUpstreamErrorMessage(errText, directRes.status)}`);
+          }
+          const directData = (await directRes.json()) as Record<string, unknown>;
+          return {
+            text: extractAssistantText(directData),
+            citations: [],
+            modelLabel: `${modelConfig.modelName} · direct`,
+          };
+        }
         const rawBody = await response.text();
         let data: {
           text?: string;
