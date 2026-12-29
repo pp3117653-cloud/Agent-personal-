@@ -9,6 +9,7 @@ import {
   Globe,
   Loader2,
   Play,
+  Plus,
   RefreshCw,
   Search,
   ShieldCheck,
@@ -24,6 +25,8 @@ import { isSafeHttpUrl } from '../utils/urlGuard';
 
 interface PublicApisExplorerViewProps {
   onSendContextToWorkspace: (promptText: string) => void;
+  agentPoolUrls?: string[];
+  onToggleAgentPoolApi?: (entry: PublicApiEntry) => void;
 }
 
 interface CatalogResponse {
@@ -76,8 +79,14 @@ function tryPrettyJson(body: string, contentType?: string): string {
 
 export function PublicApisExplorerView({
   onSendContextToWorkspace,
+  agentPoolUrls = [],
+  onToggleAgentPoolApi,
 }: PublicApisExplorerViewProps) {
   const testerRef = useRef<HTMLElement | null>(null);
+  const poolUrlSet = useMemo(
+    () => new Set(agentPoolUrls.map((u) => u.trim().replace(/\/+$/, '').toLowerCase())),
+    [agentPoolUrls]
+  );
 
   // Live GET API Tester state
   const [testUrl, setTestUrl] = useState(FEATURED_KEYLESS_ENDPOINTS[5].url); // Frankfurter FX default
@@ -601,8 +610,8 @@ export function PublicApisExplorerView({
                     </p>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-100 dark:border-zinc-800 text-[11px]">
-                    <div className="flex items-center gap-3">
+                  <div className="flex items-center justify-between gap-2 pt-2.5 border-t border-zinc-100 dark:border-zinc-800 text-[11px] flex-wrap">
+                    <div className="flex items-center gap-3 flex-wrap">
                       <button
                         type="button"
                         onClick={() => handleTestFromCatalog(entry)}
@@ -611,6 +620,24 @@ export function PublicApisExplorerView({
                         <Play className="w-3 h-3" />
                         Test Live
                       </button>
+                      {onToggleAgentPoolApi && isSafeHttpUrl(entry.url) && (() => {
+                        const norm = entry.url.trim().replace(/\/+$/, '').toLowerCase();
+                        const inPool = poolUrlSet.has(norm);
+                        return (
+                          <button
+                            type="button"
+                            onClick={() => onToggleAgentPoolApi(entry)}
+                            className={`inline-flex items-center gap-1 font-semibold transition-colors ${
+                              inPool
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-zinc-800 dark:text-zinc-200 hover:text-blue-600 dark:hover:text-blue-400'
+                            }`}
+                          >
+                            {inPool ? <Check className="w-3 h-3" /> : <Plus className="w-3 h-3" />}
+                            {inPool ? 'In Agent Pool' : 'Agent Pool'}
+                          </button>
+                        );
+                      })()}
                       <button
                         type="button"
                         onClick={() =>
@@ -620,7 +647,7 @@ export function PublicApisExplorerView({
                         }
                         className="inline-flex items-center gap-1 font-semibold text-blue-600 dark:text-blue-400 hover:underline"
                       >
-                        Ask AI to use
+                        Ask AI
                         <ArrowUpRight className="w-3 h-3" />
                       </button>
                     </div>

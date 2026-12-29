@@ -9,6 +9,11 @@ import cookieParser from 'cookie-parser';
 import { GoogleGenAI } from '@google/genai';
 import {
   buildChatCompletionsUrl,
+  buildFallbackModelsListUrl,
+  buildModelsListUrl,
+  extractAssistantText,
+  extractModelIds,
+  extractUpstreamErrorMessage,
   isIpPrivateOrLocal,
   isSafeHttpUrl,
   validateExternalEndpointUrl,
@@ -24,6 +29,13 @@ import {
   extractAgentPageSnapshot,
   type AgentSearchResult,
 } from './src/utils/agentBrowser';
+import { computeSnapshotDiff } from './src/utils/liveBrowserDiff';
+import {
+  AGENT_TOOLS,
+  CLIENT_ROUTES,
+  SYSTEM_API_ROUTES,
+  TOOL_NAME_SET,
+} from './src/utils/agentRouter';
 import {
   evalPipe as scultaEvalPipe,
   exportMesh as scultaExportMesh,
@@ -661,7 +673,7 @@ async function createServer() {
       res.status(400).json({ error: 'Unknown connector ID. Select a supported live connector.' });
     } catch (err: unknown) {
       const message = err instanceof Error ? err.message : 'Connector request failed.';
-      res.status(502).json({ error: message });
+      res.status(424).json({ error: message });
     }
   });
 
@@ -704,13 +716,50 @@ async function createServer() {
         }
       }
 
+      const proxySafeStatus = (status: number): number =>
+        status === 502 || status === 503 || status === 504 ? 424 : status;
+
+      const sanitizeRelayHeaders = (headersInput: unknown): Record<string, string> => {
+        const out: Record<string, string> = { 'Content-Type': 'application/json' };
+        if (headersInput && typeof headersInput === 'object') {
+          for (const [k, v] of Object.entries(headersInput as Record<string, unknown>)) {
+            const lower = k.toLowerCase();
+            if (
+              typeof v === 'string' &&
+              lower !== 'host' &&
+              lower !== 'content-length' &&
+              lower !== 'connection'
+            ) {
+              out[k] = v;
+            }
+          }
+        }
+        return out;
+      };
+
+      const assertPublicDnsHost = async (targetUrlStr: string): Promise<string | null> => {
+        try {
+          const hostname = new URL(targetUrlStr).hostname;
+          if (net.isIP(hostname)) {
+            return isIpPrivateOrLocal(hostname)
+              ? 'Private or local IP addresses cannot be relayed through the server.'
+              : null;
+          }
+          const records = await dns.lookup(hostname, { all: true });
+          if (records.length === 0) return `Could not resolve hostname "${hostname}".`;
+          if (records.some((r) => isIpPrivateOrLocal(r.address))) {
+            return 'Target hostname resolves to a private or local network address.';
+          }
+          return null;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : 'DNS lookup failed';
+          return `Could not resolve endpoint host: ${msg}`;
+        }
+      };
+
       if (mode === 'custom-relay') {
         const baseUrl = String(customEndpoint?.baseUrl ?? '');
         const modelName = String(customEndpoint?.modelName ?? '').trim();
-        const customHeaders =
-          customEndpoint?.headers && typeof customEndpoint.headers === 'object'
-            ? (customEndpoint.headers as Record<string, string>)
-            : {};
 
         const validation = validateExternalEndpointUrl(baseUrl);
         if (!validation.valid || !validation.normalizedUrl) {
@@ -723,20 +772,13 @@ async function createServer() {
         }
 
         const targetUrl = buildChatCompletionsUrl(validation.normalizedUrl);
-        const safeHeaders: Record<string, string> = {
-          'Content-Type': 'application/json',
-        };
-        for (const [k, v] of Object.entries(customHeaders)) {
-          const lower = k.toLowerCase();
-          if (
-            typeof v === 'string' &&
-            lower !== 'host' &&
-            lower !== 'content-length' &&
-            lower !== 'connection'
-          ) {
-            safeHeaders[k] = v;
-          }
+        const dnsErr = await assertPublicDnsHost(targetUrl);
+        if (dnsErr) {
+          res.status(400).json({ error: dnsErr });
+          return;
         }
+
+        const safeHeaders = sanitizeRelayHeaders(customEndpoint?.headers);
 
         const payloadMessages = [
           ...(systemPrompt ? [{ role: 'system', content: String(systemPrompt) }] : []),
@@ -766,6 +808,7 @@ async function createServer() {
         const upstream = await fetch(targetUrl, {
           method: 'POST',
           headers: safeHeaders,
+          redirect: 'manual',
           body: JSON.stringify({
             model: modelName,
             messages: payloadMessages,
@@ -774,10 +817,17 @@ async function createServer() {
           signal: AbortSignal.timeout(90_000),
         });
 
+        if (upstream.status >= 300 && upstream.status < 400) {
+          res.status(424).json({
+            error: `Custom endpoint redirected (${upstream.status}). Update your Base URL to the final URL directly.`,
+          });
+          return;
+        }
+
         const rawBody = await upstream.text();
         if (!upstream.ok) {
-          res.status(upstream.status).json({
-            error: `Custom model endpoint returned ${upstream.status}: ${rawBody.slice(0, 300)}`,
+          res.status(proxySafeStatus(upstream.status)).json({
+            error: extractUpstreamErrorMessage(rawBody, upstream.status),
           });
           return;
         }
@@ -786,21 +836,15 @@ async function createServer() {
         try {
           parsed = JSON.parse(rawBody) as Record<string, unknown>;
         } catch {
-          res.status(502).json({
+          res.status(424).json({
             error: 'Custom model endpoint did not return valid JSON.',
           });
           return;
         }
 
-        const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
-        const firstChoice = choices[0] as { message?: { content?: string }; text?: string } | undefined;
-        const text =
-          firstChoice?.message?.content ??
-          firstChoice?.text ??
-          (typeof parsed.response === 'string' ? parsed.response : '');
-
+        const text = extractAssistantText(parsed);
         if (!text) {
-          res.status(502).json({
+          res.status(424).json({
             error: 'Custom model endpoint returned an empty response.',
           });
           return;
@@ -817,7 +861,7 @@ async function createServer() {
 
       // Default: Built-in server-side Gemini Interactions API engine
       if (!process.env.GEMINI_API_KEY) {
-        res.status(503).json({
+        res.status(424).json({
           error:
             'The built-in engine key is not configured yet. Add it in Settings > Secrets, or switch to a Custom Model Endpoint.',
         });
@@ -937,7 +981,134 @@ async function createServer() {
     }
   });
 
-  app.post('/api/agent/test-endpoint', async (req, res) => {
+  const mapUpstreamStatus = (status: number): number =>
+    status === 502 || status === 503 || status === 504 ? 424 : status;
+
+  const verifyPublicHost = async (targetUrlStr: string): Promise<string | null> => {
+    try {
+      const hostname = new URL(targetUrlStr).hostname;
+      if (net.isIP(hostname)) {
+        return isIpPrivateOrLocal(hostname)
+          ? 'Private or local IP addresses cannot be relayed through the server.'
+          : null;
+      }
+      const records = await dns.lookup(hostname, { all: true });
+      if (records.length === 0) return `Could not resolve hostname "${hostname}".`;
+      if (records.some((r) => isIpPrivateOrLocal(r.address))) {
+        return 'Target hostname resolves to a private or local network address.';
+      }
+      return null;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'DNS lookup failed';
+      return `Could not resolve endpoint host: ${msg}`;
+    }
+  };
+
+  const buildSafeForwardHeaders = (headers: unknown): Record<string, string> => {
+    const safeHeaders: Record<string, string> = {};
+    if (headers && typeof headers === 'object') {
+      for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
+        const lower = k.toLowerCase();
+        if (
+          typeof v === 'string' &&
+          v.trim() &&
+          lower !== 'host' &&
+          lower !== 'content-length' &&
+          lower !== 'connection'
+        ) {
+          safeHeaders[k] = v;
+        }
+      }
+    }
+    return safeHeaders;
+  };
+
+  app.post('/api/agent/list-models', agentRateLimit, async (req, res) => {
+    try {
+      const { baseUrl = '', headers = {} } = req.body ?? {};
+      const validation = validateExternalEndpointUrl(String(baseUrl));
+      if (!validation.valid || !validation.normalizedUrl) {
+        res.status(400).json({ ok: false, error: validation.error });
+        return;
+      }
+
+      const primaryUrl = buildModelsListUrl(validation.normalizedUrl);
+      const fallbackUrl = buildFallbackModelsListUrl(validation.normalizedUrl);
+      const dnsErr = await verifyPublicHost(primaryUrl);
+      if (dnsErr) {
+        res.status(400).json({ ok: false, error: dnsErr });
+        return;
+      }
+
+      const safeHeaders = buildSafeForwardHeaders(headers);
+      const candidateUrls = fallbackUrl ? [primaryUrl, fallbackUrl] : [primaryUrl];
+      let lastStatus = 0;
+      let lastBody = '';
+      let usedUrl = primaryUrl;
+
+      for (const candidate of candidateUrls) {
+        usedUrl = candidate;
+        const upstream = await fetch(candidate, {
+          method: 'GET',
+          headers: safeHeaders,
+          redirect: 'manual',
+          signal: AbortSignal.timeout(15_000),
+        });
+
+        if (upstream.status >= 300 && upstream.status < 400) {
+          res.status(424).json({
+            ok: false,
+            error: `Endpoint redirected (${upstream.status}). Update your Base URL to the final URL directly.`,
+          });
+          return;
+        }
+
+        const rawBody = await upstream.text();
+        lastStatus = upstream.status;
+        lastBody = rawBody;
+
+        if (upstream.ok) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(rawBody);
+          } catch {
+            res.status(424).json({
+              ok: false,
+              error: 'Endpoint did not return valid JSON for its model list.',
+            });
+            return;
+          }
+          const models = extractModelIds(parsed);
+          res.json({
+            ok: true,
+            models,
+            sourceUrl: usedUrl,
+            message:
+              models.length > 0
+                ? `Loaded ${models.length} model${models.length === 1 ? '' : 's'} from provider.`
+                : 'Connected, but this endpoint returned an empty model list. Type your Model ID manually.',
+          });
+          return;
+        }
+
+        // Retry fallback URL only when the provider returned 404.
+        if (upstream.status !== 404) break;
+      }
+
+      res.status(mapUpstreamStatus(lastStatus || 424)).json({
+        ok: false,
+        error: extractUpstreamErrorMessage(lastBody, lastStatus || 424),
+        sourceUrl: usedUrl,
+      });
+    } catch (err: unknown) {
+      res.status(424).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Unable to fetch models from endpoint.',
+      });
+    }
+  });
+
+  app.post('/api/agent/test-endpoint', agentRateLimit, async (req, res) => {
     try {
       const { baseUrl = '', modelName = '', headers = {} } = req.body ?? {};
       const validation = validateExternalEndpointUrl(String(baseUrl));
@@ -946,36 +1117,68 @@ async function createServer() {
         return;
       }
       const targetUrl = buildChatCompletionsUrl(validation.normalizedUrl);
-      const safeHeaders: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (headers && typeof headers === 'object') {
-        for (const [k, v] of Object.entries(headers as Record<string, unknown>)) {
-          const lower = k.toLowerCase();
-          if (typeof v === 'string' && lower !== 'host' && lower !== 'content-length') {
-            safeHeaders[k] = v;
-          }
-        }
+      const dnsErr = await verifyPublicHost(targetUrl);
+      if (dnsErr) {
+        res.status(400).json({ ok: false, error: dnsErr });
+        return;
       }
-      const upstream = await fetch(targetUrl, {
-        method: 'POST',
-        headers: safeHeaders,
-        body: JSON.stringify({
-          model: String(modelName || 'default'),
-          messages: [{ role: 'user', content: 'Reply with OK.' }],
-          max_tokens: 16,
-        }),
-        signal: AbortSignal.timeout(15_000),
-      });
-      if (!upstream.ok) {
-        const text = await upstream.text();
-        res.status(upstream.status).json({
+
+      const safeHeaders = {
+        'Content-Type': 'application/json',
+        ...buildSafeForwardHeaders(headers),
+      };
+      const resolvedModel = String(modelName || 'default').trim();
+
+      const attemptTest = async (extraPayload: Record<string, unknown>) =>
+        fetch(targetUrl, {
+          method: 'POST',
+          headers: safeHeaders,
+          redirect: 'manual',
+          body: JSON.stringify({
+            model: resolvedModel,
+            messages: [{ role: 'user', content: 'Reply with OK.' }],
+            ...extraPayload,
+          }),
+          signal: AbortSignal.timeout(15_000),
+        });
+
+      let upstream = await attemptTest({ max_tokens: 16 });
+      if (upstream.status >= 300 && upstream.status < 400) {
+        res.status(424).json({
           ok: false,
-          error: `Endpoint returned ${upstream.status}: ${text.slice(0, 200)}`,
+          error: `Endpoint redirected (${upstream.status}). Update your Base URL to the final URL directly.`,
         });
         return;
       }
-      res.json({ ok: true, message: 'Connected successfully to your custom model endpoint.' });
+
+      let bodyText = await upstream.text();
+
+      // Reasoning/newer models (o1, o3, gpt-5*) reject `max_tokens` and expect `max_completion_tokens`.
+      if (
+        !upstream.ok &&
+        upstream.status === 400 &&
+        /max_completion_tokens|unsupported.*max_tokens/i.test(bodyText)
+      ) {
+        upstream = await attemptTest({ max_completion_tokens: 64 });
+        bodyText = await upstream.text();
+      }
+
+      if (!upstream.ok) {
+        res.status(mapUpstreamStatus(upstream.status)).json({
+          ok: false,
+          error: extractUpstreamErrorMessage(bodyText, upstream.status),
+          resolvedUrl: targetUrl,
+        });
+        return;
+      }
+
+      res.json({
+        ok: true,
+        message: `Connected successfully to ${resolvedModel}.`,
+        resolvedUrl: targetUrl,
+      });
     } catch (err: unknown) {
-      res.status(502).json({
+      res.status(424).json({
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to reach custom endpoint.',
       });
@@ -1069,7 +1272,7 @@ async function createServer() {
         signal: AbortSignal.timeout(10_000),
       });
       if (!upstream.ok) {
-        res.status(502).json({
+        res.status(424).json({
           ok: false,
           error: `GitHub returned HTTP ${upstream.status} while loading public-apis catalog.`,
         });
@@ -1241,12 +1444,20 @@ async function createServer() {
     }
   }
 
-  app.post('/api/browser/fetch', browserRateLimit, async (req, res) => {
-    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+  async function fetchBrowserSnapshot(
+    rawUrl: string,
+    externalSignal?: AbortSignal
+  ): Promise<
+    | { ok: true; snapshot: ReturnType<typeof extractAgentPageSnapshot> }
+    | { ok: false; status: number; error: string }
+  > {
     const initialCheck = await verifyPublicBrowserUrl(rawUrl);
     if (!initialCheck.valid || !initialCheck.normalizedUrl) {
-      res.status(400).json({ ok: false, error: initialCheck.error || 'Invalid website URL.' });
-      return;
+      return {
+        ok: false,
+        status: 400,
+        error: initialCheck.error || 'Invalid website URL.',
+      };
     }
 
     const start = Date.now();
@@ -1256,6 +1467,11 @@ async function createServer() {
     try {
       let upstream: Response | null = null;
       for (let hop = 0; hop < 4; hop++) {
+        const timeoutSignal = AbortSignal.timeout(10_000);
+        const combinedSignal = externalSignal
+          ? AbortSignal.any([timeoutSignal, externalSignal])
+          : timeoutSignal;
+
         upstream = await fetch(currentUrl, {
           method: 'GET',
           redirect: 'manual',
@@ -1266,7 +1482,7 @@ async function createServer() {
             'User-Agent':
               'Mozilla/5.0 (compatible; AtelierAgentBrowser/1.0; +https://example.invalid/agent-browser)',
           },
-          signal: AbortSignal.timeout(10_000),
+          signal: combinedSignal,
         });
         const location = upstream.headers.get('location');
         if (upstream.status >= 300 && upstream.status < 400 && location) {
@@ -1274,16 +1490,15 @@ async function createServer() {
           try {
             nextResolved = new URL(location, currentUrl).toString();
           } catch {
-            res.status(400).json({ ok: false, error: 'Website returned an invalid redirect URL.' });
-            return;
+            return { ok: false, status: 400, error: 'Website returned an invalid redirect URL.' };
           }
           const hopCheck = await verifyPublicBrowserUrl(nextResolved);
           if (!hopCheck.valid || !hopCheck.normalizedUrl) {
-            res.status(400).json({
+            return {
               ok: false,
+              status: 400,
               error: 'Redirect target was blocked because it is not a safe public website.',
-            });
-            return;
+            };
           }
           currentUrl = hopCheck.normalizedUrl;
           continue;
@@ -1292,8 +1507,7 @@ async function createServer() {
       }
 
       if (!upstream) {
-        res.status(502).json({ ok: false, error: 'No response received from website.' });
-        return;
+        return { ok: false, status: 424, error: 'No response received from website.' };
       }
 
       const contentType = upstream.headers.get('content-type') || 'text/html';
@@ -1302,11 +1516,11 @@ async function createServer() {
           contentType.trim()
         ) || !contentType;
       if (!isTextLike) {
-        res.status(415).json({
+        return {
           ok: false,
+          status: 415,
           error: `This URL returned binary content (${contentType.split(';')[0]}), which cannot be read as a web page.`,
-        });
-        return;
+        };
       }
 
       const reader = upstream.body?.getReader();
@@ -1340,18 +1554,130 @@ async function createServer() {
         truncated,
       });
 
-      res.json({
-        ok: true,
-        snapshot,
-      });
+      return { ok: true, snapshot };
     } catch (err) {
-      res.status(502).json({
+      return {
         ok: false,
+        status: 424,
         error:
           err instanceof Error
             ? `Could not load website: ${err.message}`
             : 'Unable to reach that website right now.',
-      });
+      };
+    }
+  }
+
+  app.post('/api/browser/fetch', browserRateLimit, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const result = await fetchBrowserSnapshot(rawUrl);
+    if (!result.ok) {
+      res.status(result.status).json({ ok: false, error: result.error });
+      return;
+    }
+    res.json({ ok: true, snapshot: result.snapshot });
+  });
+
+  // Real-time Server-Sent Events stream for live page monitoring and line-level diff updates.
+  app.get('/api/browser/stream', browserRateLimit, async (req, res) => {
+    const rawUrl = typeof req.query?.url === 'string' ? req.query.url.trim() : '';
+    const rawInterval = Number(req.query?.intervalSec);
+    const intervalSec = Number.isFinite(rawInterval)
+      ? Math.min(120, Math.max(5, Math.round(rawInterval)))
+      : 10;
+
+    const initialCheck = await verifyPublicBrowserUrl(rawUrl);
+    if (!initialCheck.valid || !initialCheck.normalizedUrl) {
+      res.status(400).json({ ok: false, error: initialCheck.error || 'Invalid website URL.' });
+      return;
+    }
+
+    res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+    res.setHeader('Cache-Control', 'no-cache, no-transform');
+    res.setHeader('Connection', 'keep-alive');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.flushHeaders?.();
+
+    const abortController = new AbortController();
+    let closed = false;
+    let seq = 0;
+    let lastMarkdown: string | null = null;
+    let timer: ReturnType<typeof setInterval> | null = null;
+    let maxSessionTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const sendEvent = (event: string, data: Record<string, unknown>) => {
+      if (closed) return;
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      abortController.abort();
+      if (timer) clearInterval(timer);
+      if (maxSessionTimer) clearTimeout(maxSessionTimer);
+      res.end();
+    };
+
+    req.on('close', cleanup);
+
+    const runCheck = async () => {
+      if (closed) return;
+      seq += 1;
+      const checkAt = new Date().toISOString();
+      const result = await fetchBrowserSnapshot(initialCheck.normalizedUrl!, abortController.signal);
+      if (closed) return;
+
+      if (!result.ok) {
+        sendEvent('stream_error', { seq, at: checkAt, error: result.error });
+        return;
+      }
+
+      const snap = result.snapshot;
+      if (lastMarkdown === null) {
+        lastMarkdown = snap.markdown;
+        sendEvent('snapshot', {
+          seq,
+          at: checkAt,
+          changed: false,
+          initial: true,
+          diff: null,
+          snapshot: snap,
+        });
+        return;
+      }
+
+      const diff = computeSnapshotDiff(lastMarkdown, snap.markdown);
+      if (diff.changed) {
+        lastMarkdown = snap.markdown;
+        sendEvent('snapshot', {
+          seq,
+          at: checkAt,
+          changed: true,
+          initial: false,
+          diff,
+          snapshot: snap,
+        });
+      } else {
+        sendEvent('heartbeat', {
+          seq,
+          at: checkAt,
+          fetchTimeMs: snap.fetchTimeMs,
+          status: snap.status,
+          summary: 'No changes detected',
+        });
+      }
+    };
+
+    await runCheck();
+    if (!closed) {
+      timer = setInterval(() => {
+        void runCheck();
+      }, intervalSec * 1000);
+      // Bounded 5-minute live session window to prevent dangling connections.
+      maxSessionTimer = setTimeout(() => {
+        sendEvent('done', { seq, reason: 'Live session paused after 5 minutes. Click Go Live to resume.' });
+        cleanup();
+      }, 5 * 60 * 1000);
     }
   });
 
@@ -1446,7 +1772,7 @@ async function createServer() {
         signal: AbortSignal.timeout(8_000),
       });
       if (!upstream.ok) {
-        res.status(502).json({ ok: false, error: 'Live web search is temporarily unavailable.' });
+        res.status(424).json({ ok: false, error: 'Live web search is temporarily unavailable.' });
         return;
       }
       const data = (await upstream.json()) as [string, string[], string[], string[]];
@@ -1465,6 +1791,38 @@ async function createServer() {
           });
         }
       }
+
+      // OpenSearch only matches title prefixes; fall back to full-text search when empty.
+      if (results.length === 0) {
+        const fullTextUrl = `https://en.wikipedia.org/w/api.php?action=query&list=search&srsearch=${encodeURIComponent(query)}&srlimit=8&utf8=&format=json`;
+        const ftRes = await fetch(fullTextUrl, {
+          headers: { 'User-Agent': 'AtelierAgentBrowser/1.0' },
+          signal: AbortSignal.timeout(8_000),
+        });
+        if (ftRes.ok) {
+          const ftData = (await ftRes.json()) as {
+            query?: { search?: Array<{ title?: string; snippet?: string }> };
+          };
+          const hits = Array.isArray(ftData?.query?.search) ? ftData.query.search : [];
+          for (const hit of hits) {
+            if (!hit?.title) continue;
+            const slug = encodeURIComponent(hit.title.replace(/\s+/g, '_'));
+            const cleanSnippet = String(hit.snippet ?? '')
+              .replace(/<[^>]+>/g, '')
+              .replace(/&quot;/g, '"')
+              .replace(/&amp;/g, '&')
+              .replace(/&#039;/g, "'")
+              .trim();
+            results.push({
+              title: hit.title,
+              url: `https://en.wikipedia.org/wiki/${slug}`,
+              snippet: cleanSnippet || `Wikipedia article for ${hit.title}`,
+              source: 'en.wikipedia.org',
+            });
+          }
+        }
+      }
+
       res.json({
         ok: true,
         provider: 'wikipedia',
@@ -1477,7 +1835,7 @@ async function createServer() {
         results,
       });
     } catch (err) {
-      res.status(502).json({
+      res.status(424).json({
         ok: false,
         error:
           err instanceof Error
@@ -1612,6 +1970,232 @@ async function createServer() {
       res.status(400).json({
         ok: false,
         error: err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`,
+      });
+    }
+  });
+
+  // Universal route & tool registry endpoint for live inspection and AI self-discovery.
+  app.get('/api/routes', (_req, res) => {
+    res.json({
+      ok: true,
+      clientRoutes: CLIENT_ROUTES,
+      apiRoutes: SYSTEM_API_ROUTES,
+      tools: AGENT_TOOLS,
+      counts: {
+        clientRoutes: CLIENT_ROUTES.length,
+        apiRoutes: SYSTEM_API_ROUTES.length,
+        tools: AGENT_TOOLS.length,
+      },
+      checkedAt: new Date().toISOString(),
+    });
+  });
+
+  // Unified allowlisted tool dispatcher enabling any AI model to invoke server routes safely.
+  app.post('/api/tools/call', agentRateLimit, async (req, res) => {
+    const tool = typeof req.body?.tool === 'string' ? req.body.tool.trim() : '';
+    const args =
+      req.body?.args && typeof req.body.args === 'object' && !Array.isArray(req.body.args)
+        ? (req.body.args as Record<string, unknown>)
+        : {};
+
+    if (!tool || !TOOL_NAME_SET.has(tool)) {
+      res.status(400).json({ ok: false, error: `Unknown or disallowed tool: ${tool || '(empty)'}` });
+      return;
+    }
+
+    const base = `http://127.0.0.1:${PORT}`;
+    const callInternal = async (
+      pathname: string,
+      options: { method?: 'GET' | 'POST'; body?: unknown; forwardCookie?: boolean } = {}
+    ) => {
+      const headers: Record<string, string> = {};
+      if (options.body !== undefined) headers['Content-Type'] = 'application/json';
+      if (options.forwardCookie && typeof req.headers.cookie === 'string') {
+        headers.Cookie = req.headers.cookie;
+      }
+      const r = await fetch(`${base}${pathname}`, {
+        method: options.method ?? 'POST',
+        headers,
+        body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+        signal: AbortSignal.timeout(20_000),
+      });
+      const text = await r.text();
+      let data: Record<string, unknown> = {};
+      try {
+        data = JSON.parse(text) as Record<string, unknown>;
+      } catch {
+        data = { raw: text.slice(0, 2000) };
+      }
+      return { ok: r.ok, status: r.status, data };
+    };
+
+    try {
+      switch (tool) {
+        case 'web_search': {
+          const query = typeof args.query === 'string' ? args.query.trim() : '';
+          if (!query) {
+            res.status(400).json({ ok: false, error: 'web_search requires args.query.' });
+            return;
+          }
+          const out = await callInternal('/api/browser/search', { body: { query } });
+          res.status(out.ok ? 200 : out.status === 502 ? 424 : out.status).json({
+            ok: out.ok,
+            tool,
+            result: out.data,
+          });
+          return;
+        }
+        case 'web_browse': {
+          const url = typeof args.url === 'string' ? args.url.trim() : '';
+          if (!url) {
+            res.status(400).json({ ok: false, error: 'web_browse requires args.url.' });
+            return;
+          }
+          const out = await callInternal('/api/browser/fetch', { body: { url } });
+          const snap = out.data.snapshot as Record<string, unknown> | undefined;
+          res.status(out.ok ? 200 : out.status === 502 ? 424 : out.status).json({
+            ok: out.ok,
+            tool,
+            result: snap
+              ? {
+                  title: snap.title,
+                  finalUrl: snap.finalUrl,
+                  markdown: typeof snap.markdown === 'string' ? snap.markdown.slice(0, 5000) : '',
+                  elements: Array.isArray(snap.elements) ? snap.elements.slice(0, 20) : [],
+                }
+              : out.data,
+          });
+          return;
+        }
+        case 'api_call': {
+          const url = typeof args.url === 'string' ? args.url.trim() : '';
+          if (!url) {
+            res.status(400).json({ ok: false, error: 'api_call requires args.url.' });
+            return;
+          }
+          const out = await callInternal('/api/public-apis/proxy', { body: { url } });
+          res.status(out.ok ? 200 : out.status === 502 ? 424 : out.status).json({
+            ok: out.ok && Boolean(out.data.ok),
+            tool,
+            result: {
+              status: out.data.status,
+              finalUrl: out.data.finalUrl,
+              durationMs: out.data.durationMs,
+              body: typeof out.data.body === 'string' ? out.data.body.slice(0, 4000) : undefined,
+              error: out.data.error,
+            },
+          });
+          return;
+        }
+        case 'api_search': {
+          const q = typeof args.query === 'string' ? args.query.trim().toLowerCase() : '';
+          const cat = typeof args.category === 'string' ? args.category.trim().toLowerCase() : '';
+          const noAuthOnly = Boolean(args.noAuthOnly);
+          const out = await callInternal('/api/public-apis/catalog', { method: 'GET' });
+          const entries = Array.isArray(out.data.entries)
+            ? (out.data.entries as Array<Record<string, unknown>>)
+            : [];
+          const matches = entries
+            .filter((e) => {
+              const name = String(e.name ?? '').toLowerCase();
+              const desc = String(e.description ?? '').toLowerCase();
+              const category = String(e.category ?? '').toLowerCase();
+              const auth = String(e.auth ?? '');
+              if (noAuthOnly && auth !== 'No') return false;
+              if (cat && !category.includes(cat)) return false;
+              if (q && !name.includes(q) && !desc.includes(q) && !category.includes(q)) return false;
+              return true;
+            })
+            .slice(0, 12);
+          res.json({
+            ok: out.ok,
+            tool,
+            result: { totalCatalog: entries.length, matchCount: matches.length, matches },
+          });
+          return;
+        }
+        case 'connector_run': {
+          const connectorId = typeof args.connectorId === 'string' ? args.connectorId.trim() : '';
+          const input = typeof args.input === 'string' ? args.input : '';
+          if (!connectorId) {
+            res.status(400).json({ ok: false, error: 'connector_run requires args.connectorId.' });
+            return;
+          }
+          const out = await callInternal('/api/connectors/run', { body: { connectorId, input } });
+          res.status(out.ok ? 200 : out.status === 502 ? 424 : out.status).json({
+            ok: out.ok,
+            tool,
+            result: out.data,
+          });
+          return;
+        }
+        case 'sandbox_js': {
+          const code = typeof args.code === 'string' ? args.code : '';
+          if (!code.trim()) {
+            res.status(400).json({ ok: false, error: 'sandbox_js requires args.code.' });
+            return;
+          }
+          const out = await callInternal('/api/sandbox/run-js', { body: { code } });
+          res.status(out.ok ? 200 : out.status).json({
+            ok: out.ok && Boolean(out.data.ok ?? true),
+            tool,
+            result: out.data,
+          });
+          return;
+        }
+        case 'sculta_spec': {
+          const out = await callInternal('/api/sculta/spec', { method: 'GET' });
+          res.json({
+            ok: out.ok,
+            tool,
+            result: {
+              spec: typeof out.data.spec === 'string' ? out.data.spec.slice(0, 4500) : '',
+            },
+          });
+          return;
+        }
+        case 'sculta_render': {
+          const code = typeof args.code === 'string' ? args.code : '';
+          if (!code.trim()) {
+            res.status(400).json({ ok: false, error: 'sculta_render requires args.code.' });
+            return;
+          }
+          const scene = Boolean(args.scene);
+          const out = await callInternal('/api/sculta/eval', {
+            body: { code, strict: true, scene, view: 'quad', mode: 'shaded', size: 480 },
+          });
+          res.status(out.ok ? 200 : out.status).json({
+            ok: out.ok && Boolean(out.data.ok),
+            tool,
+            result: out.data,
+          });
+          return;
+        }
+        case 'paired_status': {
+          const out = await callInternal('/api/auth/status', { method: 'GET', forwardCookie: true });
+          res.json({ ok: out.ok, tool, result: out.data });
+          return;
+        }
+        case 'system_routes': {
+          res.json({
+            ok: true,
+            tool,
+            result: {
+              clientRoutes: CLIENT_ROUTES.map((r) => ({ path: r.path, label: r.label })),
+              apiRoutes: SYSTEM_API_ROUTES.map((r) => `${r.method} ${r.path}`),
+              tools: AGENT_TOOLS.map((t) => t.name),
+            },
+          });
+          return;
+        }
+        default:
+          res.status(400).json({ ok: false, error: `Tool "${tool}" runs client-side in the browser.` });
+      }
+    } catch (err) {
+      res.status(424).json({
+        ok: false,
+        tool,
+        error: err instanceof Error ? err.message : 'Tool execution failed.',
       });
     }
   });

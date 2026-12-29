@@ -13,6 +13,7 @@ import {
   HardDriveDownload,
   MessageSquare,
   Moon,
+  Network,
   Palette,
   Plus,
   Search,
@@ -22,6 +23,7 @@ import {
   TerminalSquare,
   Upload,
 } from 'lucide-react';
+import { AGENT_TOOLS } from '../utils/agentRouter';
 import type { AgentTask } from '../types/agent';
 
 export type CommandNavTarget =
@@ -35,6 +37,7 @@ export type CommandNavTarget =
   | 'suite'
   | 'extensions'
   | 'library'
+  | 'routes'
   | 'capabilities'
   | 'memory'
   | 'system'
@@ -189,6 +192,15 @@ export function CommandPaletteModal({
         icon: Compass,
         keywords: 'guide help capabilities examples',
         run: () => onNavigate('capabilities'),
+      },
+      {
+        id: 'nav-routes',
+        group: 'Studios',
+        label: 'Connected Routes & Tools',
+        hint: `${AGENT_TOOLS.length} AI tools & all URLs`,
+        icon: Network,
+        keywords: 'routes tools map api endpoints dispatcher url',
+        run: () => onNavigate('routes'),
       },
       {
         id: 'nav-memory',

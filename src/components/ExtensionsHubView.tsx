@@ -11,6 +11,7 @@ import {
   Play,
   Plus,
   Search,
+  Sparkles,
   Trash2,
 } from 'lucide-react';
 import type { McpPermission, McpToolDescriptor } from '../types/agent';
@@ -29,8 +30,10 @@ import { DirectAppsPanel } from './DirectAppsPanel';
 import { PairedAppsPanel } from './PairedAppsPanel';
 import { PublicApisExplorerView } from './PublicApisExplorerView';
 import type { PairedProviderStatus } from '../utils/pairedApps';
+import type { UnifiedApiEntry } from '../utils/apiHub';
+import type { PublicApiEntry } from '../utils/publicApisParser';
 
-type HubTab = 'paired' | 'all-apis' | 'direct' | 'live' | 'github' | 'skills' | 'custom';
+type HubTab = 'all-apis' | 'paired' | 'direct' | 'live' | 'github' | 'skills' | 'custom';
 
 interface ConnectorResponse {
   ok?: boolean;
@@ -79,6 +82,18 @@ interface ExtensionsHubViewProps {
   onGoogleSignOut: () => Promise<void>;
   onGoogleAuthExpired: () => void;
   onSendContextToWorkspace: (promptText: string) => void;
+  apiHubPool?: UnifiedApiEntry[];
+  onToggleApiPoolEntry?: (id: string) => void;
+  onAddCustomApiPoolEntry?: (entry: {
+    name: string;
+    url: string;
+    category: string;
+    description: string;
+  }) => void;
+  onRemoveApiPoolEntry?: (id: string) => void;
+  onTogglePublicApiInPool?: (entry: PublicApiEntry) => void;
+  autoApiEnabled?: boolean;
+  onToggleAutoApi?: () => void;
 }
 
 const ALL_PERMS: McpPermission[] = ['read', 'compute', 'render', 'network', 'external_action'];
@@ -122,10 +137,30 @@ export function ExtensionsHubView({
   onGoogleSignOut,
   onGoogleAuthExpired,
   onSendContextToWorkspace,
+  apiHubPool = [],
+  onToggleApiPoolEntry,
+  onAddCustomApiPoolEntry,
+  onRemoveApiPoolEntry,
+  onTogglePublicApiInPool,
+  autoApiEnabled = true,
+  onToggleAutoApi,
 }: ExtensionsHubViewProps) {
-  const [tab, setTab] = useState<HubTab>('paired');
+  const [tab, setTab] = useState<HubTab>('all-apis');
   const [notice, setNotice] = useState('');
   const [copiedId, setCopiedId] = useState('');
+
+  // Unified API Hub Pool state
+  const [poolSearch, setPoolSearch] = useState('');
+  const [showAddPoolForm, setShowAddPoolForm] = useState(false);
+  const [poolName, setPoolName] = useState('');
+  const [poolUrl, setPoolUrl] = useState('');
+  const [poolCategory, setPoolCategory] = useState('Custom');
+  const [poolDesc, setPoolDesc] = useState('');
+  const [poolFormError, setPoolFormError] = useState('');
+  const [poolTestingId, setPoolTestingId] = useState<string | null>(null);
+  const [poolTestResults, setPoolTestResults] = useState<
+    Record<string, { ok: boolean; status?: number; durationMs?: number; preview: string }>
+  >({});
 
   // Live connector tester state
   const [connectorInputs, setConnectorInputs] = useState<Record<string, string>>(() =>
@@ -326,6 +361,96 @@ export function ExtensionsHubView({
   };
 
   const activeSkillsCount = skills.filter((s) => s.enabled).length;
+  const armedPoolCount = useMemo(
+    () => apiHubPool.filter((a) => a.enabled && a.auth === 'No' && isSafeHttpUrl(a.url)).length,
+    [apiHubPool]
+  );
+  const filteredPool = useMemo(() => {
+    const q = poolSearch.trim().toLowerCase();
+    if (!q) return apiHubPool;
+    return apiHubPool.filter(
+      (a) =>
+        a.name.toLowerCase().includes(q) ||
+        a.category.toLowerCase().includes(q) ||
+        a.description.toLowerCase().includes(q) ||
+        a.url.toLowerCase().includes(q)
+    );
+  }, [apiHubPool, poolSearch]);
+
+  const handleTestPoolApi = async (entry: UnifiedApiEntry) => {
+    setPoolTestingId(entry.id);
+    try {
+      const res = await fetch('/api/public-apis/proxy', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: entry.url }),
+      });
+      const data = (await res.json()) as {
+        ok?: boolean;
+        status?: number;
+        durationMs?: number;
+        body?: string;
+        error?: string;
+      };
+      if (!res.ok || !data.ok) {
+        setPoolTestResults((prev) => ({
+          ...prev,
+          [entry.id]: {
+            ok: false,
+            durationMs: data.durationMs,
+            preview: data.error || `HTTP ${res.status}`,
+          },
+        }));
+      } else {
+        setPoolTestResults((prev) => ({
+          ...prev,
+          [entry.id]: {
+            ok: true,
+            status: data.status,
+            durationMs: data.durationMs,
+            preview: (data.body || '').slice(0, 320),
+          },
+        }));
+      }
+    } catch (err) {
+      setPoolTestResults((prev) => ({
+        ...prev,
+        [entry.id]: {
+          ok: false,
+          preview: err instanceof Error ? err.message : 'Network error.',
+        },
+      }));
+    } finally {
+      setPoolTestingId(null);
+    }
+  };
+
+  const handleAddPoolApiSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    setPoolFormError('');
+    const name = poolName.trim();
+    const url = poolUrl.trim();
+    if (!name || !url) {
+      setPoolFormError('Enter both a name and a public HTTPS GET URL.');
+      return;
+    }
+    if (!isSafeHttpUrl(url) || !url.toLowerCase().startsWith('https://')) {
+      setPoolFormError('Only safe public HTTPS URLs are allowed in the Agent API pool.');
+      return;
+    }
+    onAddCustomApiPoolEntry?.({
+      name,
+      url,
+      category: poolCategory.trim() || 'Custom',
+      description: poolDesc.trim() || 'Custom public HTTPS GET endpoint for autonomous agent lookups.',
+    });
+    setPoolName('');
+    setPoolUrl('');
+    setPoolCategory('Custom');
+    setPoolDesc('');
+    setShowAddPoolForm(false);
+    flashNotice(`Added "${name}" to Agent Auto-Use API Pool`);
+  };
 
   return (
     <div className="h-full overflow-y-auto px-6 py-8 sm:px-10 bg-zinc-50 dark:bg-zinc-950">
@@ -367,11 +492,11 @@ export function ExtensionsHubView({
         >
           {(
             [
+              { id: 'all-apis', label: `All APIs Hub (${armedPoolCount} armed)` },
               {
                 id: 'paired',
                 label: `Paired Apps (Live) (${pairedProviders.filter((p) => p.connected).length + (localBridgeConnected ? 1 : 0) + (googleAccessToken ? 1 : 0)}/${pairedProviders.length + 2})`,
               },
-              { id: 'all-apis', label: 'All Public APIs (Live)' },
               { id: 'direct', label: `Direct Apps & QR (${DIRECT_APPS.length})` },
               { id: 'live', label: `Live API Tools (${LIVE_CONNECTORS.length})` },
               { id: 'github', label: `GitHub Plugins & MCP (${GITHUB_EXTENSIONS.length})` },
@@ -421,9 +546,288 @@ export function ExtensionsHubView({
           />
         )}
 
-        {/* TAB 0B: ALL PUBLIC APIS (LIVE DIRECTORY & SAFE GET TESTER) */}
+        {/* TAB 0B: UNIFIED ALL APIS HUB (AGENT AUTO-USE POOL + LIVE CONNECTORS + 2,985 PUBLIC APIS) */}
         {tab === 'all-apis' && (
-          <PublicApisExplorerView onSendContextToWorkspace={onSendContextToWorkspace} />
+          <div className="space-y-8">
+            {/* 1. Agent Auto-Use Pool */}
+            <section className="p-5 sm:p-6 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl space-y-4">
+              <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                <div className="space-y-1 max-w-2xl">
+                  <div className="flex items-center gap-2 text-xs font-mono text-zinc-500 dark:text-zinc-400">
+                    <Sparkles className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
+                    <span>Unified Agent Pool · {armedPoolCount} of {apiHubPool.length} APIs armed</span>
+                  </div>
+                  <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-100">
+                    Agent Auto-Use API Pool
+                  </h2>
+                  <p className="text-xs text-zinc-600 dark:text-zinc-400 leading-relaxed">
+                    Every enabled keyless HTTPS GET API here is available in one place. When Auto-API is On in Chat, the agent automatically selects and calls up to 3 relevant APIs whenever a prompt needs live data.
+                  </p>
+                </div>
+                <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                  {onToggleAutoApi && (
+                    <button
+                      type="button"
+                      onClick={onToggleAutoApi}
+                      aria-pressed={autoApiEnabled}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap ${
+                        autoApiEnabled
+                          ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                          : 'border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950 text-zinc-600 dark:text-zinc-400'
+                      }`}
+                    >
+                      <Sparkles className="w-3 h-3" />
+                      Auto-API: {autoApiEnabled ? 'On' : 'Off'}
+                    </button>
+                  )}
+                  {onAddCustomApiPoolEntry && (
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPoolForm((o) => !o)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 hover:opacity-90 whitespace-nowrap"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                      Add Custom API
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {showAddPoolForm && onAddCustomApiPoolEntry && (
+                <form
+                  onSubmit={handleAddPoolApiSubmit}
+                  className="p-4 rounded-lg border border-zinc-200 dark:border-zinc-800 bg-zinc-50/80 dark:bg-zinc-950 space-y-3"
+                >
+                  <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                    Add a public HTTPS GET API (secret-free metadata only — never paste API keys)
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+                    <input
+                      type="text"
+                      value={poolName}
+                      onChange={(e) => setPoolName(e.target.value)}
+                      placeholder="API Name (e.g., Open-Meteo Tokyo)"
+                      className="px-3 py-1.5 text-xs rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                    />
+                    <input
+                      type="text"
+                      value={poolCategory}
+                      onChange={(e) => setPoolCategory(e.target.value)}
+                      placeholder="Category (e.g., Weather)"
+                      className="px-3 py-1.5 text-xs rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                    />
+                    <input
+                      type="url"
+                      value={poolUrl}
+                      onChange={(e) => setPoolUrl(e.target.value)}
+                      placeholder="https://api.example.com/v1/data"
+                      className="px-3 py-1.5 text-xs font-mono rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                    />
+                  </div>
+                  <input
+                    type="text"
+                    value={poolDesc}
+                    onChange={(e) => setPoolDesc(e.target.value)}
+                    placeholder="Short description & trigger keywords (helps the agent know when to call it)"
+                    className="w-full px-3 py-1.5 text-xs rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900"
+                  />
+                  {poolFormError && (
+                    <p className="text-xs text-red-600 dark:text-red-400">{poolFormError}</p>
+                  )}
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="submit"
+                      className="px-3 py-1.5 text-xs font-semibold rounded-md bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900"
+                    >
+                      Save to Pool
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setShowAddPoolForm(false)}
+                      className="px-3 py-1.5 text-xs text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100"
+                    >
+                      Cancel
+                    </button>
+                  </div>
+                </form>
+              )}
+
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-zinc-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={poolSearch}
+                  onChange={(e) => setPoolSearch(e.target.value)}
+                  placeholder="Filter APIs in your agent pool…"
+                  aria-label="Filter APIs in agent pool"
+                  className="w-full pl-8 pr-3 py-2 text-xs rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950"
+                />
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3 max-h-[420px] overflow-y-auto pr-1">
+                {filteredPool.map((entry) => {
+                  const testRes = poolTestResults[entry.id];
+                  const isTesting = poolTestingId === entry.id;
+                  return (
+                    <article
+                      key={entry.id}
+                      className="p-3.5 rounded-lg border border-zinc-200/90 dark:border-zinc-800 bg-zinc-50/50 dark:bg-zinc-950/60 flex flex-col justify-between gap-2.5"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="text-[10px] font-mono uppercase text-zinc-500 truncate">
+                            {entry.category} · {entry.source}
+                          </span>
+                          <label className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 cursor-pointer shrink-0">
+                            <input
+                              type="checkbox"
+                              checked={entry.enabled}
+                              onChange={() => onToggleApiPoolEntry?.(entry.id)}
+                              aria-label={`Allow agent to use ${entry.name}`}
+                              className="w-3.5 h-3.5 accent-zinc-900 dark:accent-zinc-100"
+                            />
+                            {entry.enabled ? 'On' : 'Off'}
+                          </label>
+                        </div>
+                        <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+                          {entry.name}
+                        </h3>
+                        <p className="text-[11px] text-zinc-500 dark:text-zinc-400 line-clamp-2 leading-snug">
+                          {entry.description}
+                        </p>
+                      </div>
+
+                      <div className="space-y-2">
+                        {testRes && (
+                          <div
+                            className={`p-2 rounded text-[10px] font-mono break-all ${
+                              testRes.ok
+                                ? 'bg-emerald-50 dark:bg-emerald-950/35 text-emerald-800 dark:text-emerald-300'
+                                : 'bg-red-50 dark:bg-red-950/35 text-red-700 dark:text-red-400'
+                            }`}
+                          >
+                            <div>
+                              {testRes.ok ? `HTTP ${testRes.status}` : 'Error'}
+                              {testRes.durationMs !== undefined ? ` · ${testRes.durationMs}ms` : ''}
+                            </div>
+                            <div className="line-clamp-2 mt-0.5 opacity-85">{testRes.preview}</div>
+                          </div>
+                        )}
+                        <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-zinc-200/70 dark:border-zinc-800 text-[11px]">
+                          <button
+                            type="button"
+                            disabled={isTesting}
+                            onClick={() => void handleTestPoolApi(entry)}
+                            className="inline-flex items-center gap-1 font-medium text-zinc-700 dark:text-zinc-300 hover:text-zinc-950 dark:hover:text-white disabled:opacity-50"
+                          >
+                            {isTesting ? (
+                              <Loader2 className="w-3 h-3 animate-spin" />
+                            ) : (
+                              <Play className="w-3 h-3" />
+                            )}
+                            Test
+                          </button>
+                          {entry.source !== 'featured' && onRemoveApiPoolEntry && (
+                            <button
+                              type="button"
+                              onClick={() => onRemoveApiPoolEntry(entry.id)}
+                              aria-label={`Remove ${entry.name} from pool`}
+                              className="text-zinc-400 hover:text-red-600"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 2. Built-in Live Connectors right inside the unified hub */}
+            <section className="space-y-3">
+              <div className="flex items-center justify-between">
+                <div>
+                  <h2 className="text-base font-display font-semibold text-zinc-900 dark:text-zinc-100">
+                    Built-in Live Connectors ({LIVE_CONNECTORS.length})
+                  </h2>
+                  <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                    Dedicated no-key live tools (GitHub search, Hacker News, Open-Meteo, arXiv, Wikipedia & more) wired straight into Chat.
+                  </p>
+                </div>
+              </div>
+              <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+                {LIVE_CONNECTORS.map((conn) => {
+                  const enabled = enabledConnectorIds.includes(conn.id);
+                  const loading = connectorLoading === conn.id;
+                  const result = connectorResults[conn.id];
+                  return (
+                    <article
+                      key={conn.id}
+                      className="p-3.5 bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 rounded-xl space-y-2.5"
+                    >
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-mono text-zinc-500 truncate">
+                            {conn.category} · {conn.provider}
+                          </div>
+                          <h3 className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate mt-0.5">
+                            {conn.name}
+                          </h3>
+                        </div>
+                        <label className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-600 dark:text-zinc-300 cursor-pointer shrink-0">
+                          <input
+                            type="checkbox"
+                            checked={enabled}
+                            onChange={() => onToggleConnector(conn.id)}
+                            className="w-3.5 h-3.5 accent-zinc-900 dark:accent-zinc-100"
+                          />
+                          {enabled ? 'On' : 'Off'}
+                        </label>
+                      </div>
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          value={connectorInputs[conn.id] ?? ''}
+                          onChange={(e) =>
+                            setConnectorInputs((prev) => ({ ...prev, [conn.id]: e.target.value }))
+                          }
+                          placeholder={conn.inputPlaceholder}
+                          className="flex-1 min-w-0 px-2.5 py-1 text-[11px] rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-950"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => void handleRunLiveConnector(conn.id)}
+                          disabled={loading}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-semibold text-white bg-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 rounded-md disabled:opacity-50 shrink-0"
+                        >
+                          {loading ? <Loader2 className="w-3 h-3 animate-spin" /> : <Play className="w-2.5 h-2.5" />}
+                          Run
+                        </button>
+                      </div>
+                      {result && (
+                        <p
+                          className={`text-[11px] line-clamp-2 ${
+                            result.error ? 'text-red-600 dark:text-red-400' : 'text-zinc-600 dark:text-zinc-300'
+                          }`}
+                        >
+                          {result.error || result.summary}
+                        </p>
+                      )}
+                    </article>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* 3. Full Live 2,985 Public APIs Catalog */}
+            <PublicApisExplorerView
+              onSendContextToWorkspace={onSendContextToWorkspace}
+              agentPoolUrls={apiHubPool.map((a) => a.url)}
+              onToggleAgentPoolApi={onTogglePublicApiInPool}
+            />
+          </div>
         )}
 
         {/* TAB 0C: DIRECT NO-API APPS & QR HAND-OFF */}

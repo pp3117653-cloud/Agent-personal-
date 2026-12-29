@@ -4,6 +4,7 @@ import {
   Compass,
   Download,
   HardDriveDownload,
+  Network,
   Settings2,
   ShieldCheck,
   Upload,
@@ -11,9 +12,11 @@ import {
 import type { ModelConfig } from '../types/agent';
 import { CapabilitiesView } from './CapabilitiesView';
 import { MemoryRemindersView } from './MemoryRemindersView';
+import { RoutesMapView } from './RoutesMapView';
 import { SystemSafetyView } from './SystemSafetyView';
+import { AGENT_TOOLS } from '../utils/agentRouter';
 
-export type SettingsTab = 'model' | 'memory' | 'safety' | 'backup' | 'guide';
+export type SettingsTab = 'model' | 'routes' | 'memory' | 'safety' | 'backup' | 'guide';
 
 export interface SettingsRoomViewProps {
   activeTab: SettingsTab;
@@ -33,6 +36,7 @@ export interface SettingsRoomViewProps {
   onTriggerImportBackup: () => void;
   memoryProps: React.ComponentProps<typeof MemoryRemindersView>;
   systemProps: React.ComponentProps<typeof SystemSafetyView>;
+  routesProps: React.ComponentProps<typeof RoutesMapView>;
   onUseStarterPrompt: (prompt: string) => void;
 }
 
@@ -47,6 +51,12 @@ const SETTINGS_NAV: Array<{
     label: 'AI Model',
     description: 'Endpoint, model ID & mode',
     icon: Settings2,
+  },
+  {
+    id: 'routes',
+    label: 'Routes & Tools',
+    description: `${AGENT_TOOLS.length} AI tools & all URLs`,
+    icon: Network,
   },
   {
     id: 'memory',
@@ -86,6 +96,7 @@ export function SettingsRoomView({
   onTriggerImportBackup,
   memoryProps,
   systemProps,
+  routesProps,
   onUseStarterPrompt,
 }: SettingsRoomViewProps) {
   return (
@@ -256,6 +267,7 @@ export function SettingsRoomView({
           </div>
         )}
 
+        {activeTab === 'routes' && <RoutesMapView {...routesProps} />}
         {activeTab === 'memory' && <MemoryRemindersView {...memoryProps} />}
         {activeTab === 'safety' && <SystemSafetyView {...systemProps} />}
         {activeTab === 'guide' && <CapabilitiesView onUsePrompt={onUseStarterPrompt} />}

@@ -45,6 +45,14 @@ import {
   Search,
   LayoutGrid,
   Boxes,
+  Wrench,
+  Network,
+  SquarePen,
+  Monitor,
+  AppWindow,
+  Presentation,
+  Clock,
+  BookOpen,
 } from 'lucide-react';
 import type {
   AgentIdentityProfile,
@@ -105,6 +113,27 @@ import {
   type ScultaSavedModel,
 } from './data/scultaAssemblies';
 import {
+  autoSelectApisForPrompt,
+  loadApiHubPool,
+  publicApiToUnifiedEntry,
+  saveApiHubPool,
+  type UnifiedApiEntry,
+} from './utils/apiHub';
+import {
+  AGENT_TOOLS,
+  getPathForLocation,
+  parseLocationPath,
+  parseToolCallsFromReply,
+  stripToolCallsFromReply,
+  type ParsedToolCall,
+} from './utils/agentRouter';
+import {
+  analyzeTaskToolNeeds,
+  buildAdaptiveToolPrompt,
+  describeToolsForUnlock,
+} from './utils/toolProvisioner';
+import { runClientSuiteTool } from './utils/clientSuiteTool';
+import {
   buildWorkspaceBackup,
   parseWorkspaceBackupJson,
   triggerJsonDownload,
@@ -148,7 +177,12 @@ import {
 } from './utils/rateLimiter';
 import { parseAgentOutput } from './utils/artifactParser';
 import { UNIVERSAL_AGENT_SYSTEM_PROMPT } from './utils/agentSystemPrompt';
-import { buildChatCompletionsUrl, isSafeHttpUrl } from './utils/urlGuard';
+import {
+  buildChatCompletionsUrl,
+  extractAssistantText,
+  extractUpstreamErrorMessage,
+  isSafeHttpUrl,
+} from './utils/urlGuard';
 import {
   DEFAULT_IDENTITY_PROFILE,
   buildMemoryPromptSection,
@@ -198,6 +232,8 @@ const STORAGE_CONNECTORS_KEY = 'atelier_agent_connectors_v1';
 const STORAGE_DIRECT_APPS_KEY = 'atelier_agent_direct_apps_v1';
 const STORAGE_LOCAL_BRIDGE_KEY = 'atelier_agent_local_bridge_v1';
 const STORAGE_AUTO_ROUTE_KEY = 'atelier_agent_auto_route_v1';
+const STORAGE_AUTO_API_KEY = 'atelier_auto_api_enabled_v1';
+const STORAGE_AGENT_TOOLS_KEY = 'atelier_agent_tools_v1';
 
 const DEFAULT_MEMORY_NOTES: MemoryNote[] = [
   {
@@ -278,11 +314,18 @@ export default function App() {
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(
     () => loadInitialTasks()[0]?.artifacts[0]?.id ?? null
   );
-  const [view, setView] = useState<NavView>('hub');
+  const initialRoute =
+    typeof window !== 'undefined'
+      ? parseLocationPath(window.location.pathname)
+      : { view: 'hub' as NavView, settingsTab: 'model' as SettingsTab };
+  const [view, setView] = useState<NavView>(initialRoute.view);
   const [lastStudioView, setLastStudioView] = useState<StudioView>('sculta');
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('model');
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>(initialRoute.settingsTab);
   const [taskSearch, setTaskSearch] = useState('');
-  const [pendingHubPrompt, setPendingHubPrompt] = useState<string | null>(null);
+  const pendingAutoSendRef = useRef<string | null>(null);
+  const runAgentRef = useRef<(overridePrompt?: string, bypassApproval?: boolean) => Promise<void>>(
+    async () => {}
+  );
   const [selectedChatTools, setSelectedChatTools] = useState<ChatToolId[]>([]);
   const [chatBrowserUrl, setChatBrowserUrl] = useState('');
   const [workbenchTab, setWorkbenchTab] = useState<ChatWorkbenchTab>('files');
@@ -361,6 +404,8 @@ export default function App() {
   });
 
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
+  const [mobileNavOpen, setMobileNavOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [mobilePreviewOpen, setMobilePreviewOpen] = useState(false);
 
   const [prompt, setPrompt] = useState('');
@@ -391,6 +436,21 @@ export default function App() {
       return true;
     }
   });
+  const [autoApiEnabled, setAutoApiEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_AUTO_API_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [agentToolsEnabled, setAgentToolsEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(STORAGE_AGENT_TOOLS_KEY) !== 'false';
+    } catch {
+      return true;
+    }
+  });
+  const [apiHubPool, setApiHubPool] = useState<UnifiedApiEntry[]>(() => loadApiHubPool());
   const [briefPreviewOpen, setBriefPreviewOpen] = useState(false);
   const [briefOverride, setBriefOverride] = useState<string | null>(null);
   const [expandedBriefMsgIds, setExpandedBriefMsgIds] = useState<Record<string, boolean>>({});
@@ -859,6 +919,46 @@ export default function App() {
     }
   }, [autoRouteEnabled]);
 
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_AUTO_API_KEY, String(autoApiEnabled));
+    } catch {
+      // ignore storage errors
+    }
+  }, [autoApiEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_AGENT_TOOLS_KEY, String(agentToolsEnabled));
+    } catch {
+      // ignore storage errors
+    }
+  }, [agentToolsEnabled]);
+
+  useEffect(() => {
+    saveApiHubPool(apiHubPool);
+  }, [apiHubPool]);
+
+  // Bidirectional URL routing so every room, studio, and settings tab gets its own real URL route.
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const targetPath = getPathForLocation(view, settingsTab);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ view, settingsTab }, '', targetPath);
+    }
+  }, [view, settingsTab]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const onPopState = () => {
+      const next = parseLocationPath(window.location.pathname);
+      setView(next.view);
+      setSettingsTab(next.settingsTab);
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
   const liveEnhancement = useMemo(
     () => enhancePromptAsPerfectionist(prompt, perfectionistLevel, attachments.length),
     [prompt, perfectionistLevel, attachments.length]
@@ -968,6 +1068,11 @@ export default function App() {
       setView(target);
       return;
     }
+    if (target === 'routes') {
+      setSettingsTab('routes');
+      setView('settings');
+      return;
+    }
     if (target === 'memory') {
       setSettingsTab('memory');
       setView('settings');
@@ -991,19 +1096,23 @@ export default function App() {
     setView(target);
   }, []);
 
-  const handleQuickPromptFromHub = useCallback((promptText: string) => {
+  const handleQuickPromptFromHub = useCallback((promptText: string, tools?: ChatToolId[]) => {
+    if (tools && tools.length > 0) {
+      setSelectedChatTools(tools);
+    }
+    pendingAutoSendRef.current = promptText;
     setActiveTaskId(null);
     setSelectedArtifactId(null);
+    setPrompt(promptText);
     setView('workspace');
-    setPendingHubPrompt(promptText);
   }, []);
 
   useEffect(() => {
-    if (!pendingHubPrompt || view !== 'workspace') return;
-    const textToRun = pendingHubPrompt;
-    setPendingHubPrompt(null);
-    setPrompt(textToRun);
-  }, [pendingHubPrompt, view]);
+    if (view !== 'workspace' || !pendingAutoSendRef.current) return;
+    const textToRun = pendingAutoSendRef.current;
+    pendingAutoSendRef.current = null;
+    void runAgentRef.current(textToRun);
+  }, [view]);
 
   const handleNewTask = () => {
     setActiveTaskId(null);
@@ -1071,13 +1180,10 @@ export default function App() {
         });
         if (!upstream.ok) {
           const errText = await upstream.text();
-          throw new Error(`Local model error (${upstream.status}): ${errText.slice(0, 180)}`);
+          throw new Error(`Local model error: ${extractUpstreamErrorMessage(errText, upstream.status)}`);
         }
-        const data = (await upstream.json()) as {
-          choices?: Array<{ message?: { content?: string }; text?: string }>;
-          response?: string;
-        };
-        return data.choices?.[0]?.message?.content ?? data.choices?.[0]?.text ?? data.response ?? '';
+        const data = (await upstream.json()) as Record<string, unknown>;
+        return extractAssistantText(data);
       }
 
       const headers: Record<string, string> = {};
@@ -1103,7 +1209,13 @@ export default function App() {
               : undefined,
         }),
       });
-      const data = (await response.json()) as { text?: string; error?: string };
+      const rawBody = await response.text();
+      let data: { text?: string; error?: string } = {};
+      try {
+        data = JSON.parse(rawBody) as { text?: string; error?: string };
+      } catch {
+        throw new Error(extractUpstreamErrorMessage(rawBody, response.status));
+      }
       if (!response.ok) {
         throw new Error(data.error || `Model request failed (${response.status})`);
       }
@@ -1816,6 +1928,42 @@ export default function App() {
         }
       }
 
+      if (autoApiEnabled && apiHubPool.length > 0) {
+        const excludeUrls = (autoPlan?.apiCalls ?? [])
+          .filter((c): c is Extract<typeof c, { kind: 'proxy_get' }> => c.kind === 'proxy_get')
+          .map((c) => c.url);
+        const autonomousApis = autoSelectApisForPrompt(text, apiHubPool, {
+          maxCalls: 3,
+          excludeUrls,
+        });
+        if (autonomousApis.length > 0) {
+          const autoResults = await Promise.allSettled(
+            autonomousApis.map(async (api) => {
+              const r = await fetch('/api/public-apis/proxy', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                signal: controller.signal,
+                body: JSON.stringify({ url: api.url }),
+              });
+              const data = (await r.json()) as { ok?: boolean; body?: string };
+              if (!r.ok || !data.ok || !data.body) return null;
+              return {
+                label: api.label,
+                content: data.body.slice(0, 3200),
+              };
+            })
+          );
+          for (const item of autoResults) {
+            if (item.status === 'fulfilled' && item.value) {
+              executedApiLabels.push(item.value.label);
+              contextBlocks.push(
+                fenceUntrustedData(`agent-auto-api:${item.value.label}`, item.value.content)
+              );
+            }
+          }
+        }
+      }
+
       if (mergedTools.shouldRunSculta) {
         try {
           const sr = await fetch('/api/sculta/spec', { signal: controller.signal });
@@ -1872,7 +2020,56 @@ export default function App() {
       const designHint = mergedTools.shouldIncludeDesignHint
         ? '\n\nDESIGN STUDIO ACTIVE: Include a ready-to-render visual deliverable (clean ```svg graphic, ```html interactive preview, or ```canvas motion reel) alongside your concise summary.'
         : '';
-      const systemPrompt = `${basePrompt}${roleSection}${skillsSection}${autoSkillsSection}${scultaSpecInstruction}${sandboxHint}${designHint}${directAppsSection}${pairedAppsSection}${googleSection}${memorySection}`;
+      // Stage 1: Analyze exactly which tools this task needs BEFORE calling the model.
+      const armedPoolForModel = apiHubPool
+        .filter((a) => a.enabled && a.auth === 'No')
+        .map((a) => ({ name: a.name, category: a.category, url: a.url }));
+      const connectedPairedCount =
+        pairedProviders.filter((p) => p.connected).length +
+        (localBridgeConnected ? 1 : 0) +
+        (googleAccessToken ? 1 : 0);
+      const provisionPlan = agentToolsEnabled
+        ? analyzeTaskToolNeeds({
+            prompt: text,
+            selectedChatTools: effectiveSelectedTools,
+            hasAttachments: attachments.length > 0,
+            armedApiCount: armedPoolForModel.length,
+            enabledConnectorIds,
+            memoryCount: memoryNotes.length,
+            remindersCount: reminders.length,
+            deliverablesCount: tasks.reduce((sum, t) => sum + t.artifacts.length, 0),
+            connectedPairedCount,
+            currentPath: getPathForLocation(view, settingsTab),
+          })
+        : null;
+      const activeGrantedTools = new Set<string>(provisionPlan?.grantedTools ?? []);
+      const autoProvisionedMidTask: string[] = [];
+
+      const toolsProtocolSection =
+        agentToolsEnabled && provisionPlan
+          ? buildAdaptiveToolPrompt({
+              grantedTools: provisionPlan.grantedTools,
+              armedPoolApis: armedPoolForModel.slice(0, 12),
+              enabledConnectorIds,
+              worldState: {
+                currentPath: getPathForLocation(view, settingsTab),
+                deliverablesCount: tasks.reduce((sum, t) => sum + t.artifacts.length, 0),
+                memoryCount: memoryNotes.length,
+                remindersCount: reminders.length,
+                connectedPairedCount,
+                armedApiCount: armedPoolForModel.length,
+                savedScultaCount: savedScultaModels.length,
+              },
+            })
+          : '';
+      if (provisionPlan && provisionPlan.grantedTools.length > 0) {
+        liveSteps[0] = {
+          ...liveSteps[0],
+          status: 'completed',
+          detail: provisionPlan.summary,
+        };
+      }
+      const systemPrompt = `${basePrompt}${roleSection}${skillsSection}${autoSkillsSection}${scultaSpecInstruction}${sandboxHint}${designHint}${toolsProtocolSection}${directAppsSection}${pairedAppsSection}${googleSection}${memorySection}`;
 
       // Automatically deploy a right-sized multi-agent team when the task benefits from parallel specialists (or user toggled Swarm)
       let autoSwarmReports: Array<{ id: string; role: string; division: string; output: string }> | undefined;
@@ -1985,54 +2182,60 @@ export default function App() {
         ? [{ role: 'user' as const, content: synthesisUserPrompt }]
         : finalRequestMessages;
 
-      if (modelConfig.mode === 'custom-direct') {
-        if (!modelConfig.baseUrl.trim() || !modelConfig.modelName.trim()) {
-          throw new Error('Please configure your Base URL and Model ID in Connect Model.');
+      let toolDrivenScultaPreview: AgentMessage['autoScultaPreview'] = undefined;
+
+      const executeSingleModelTurn = async (
+        msgs: Array<{
+          role: 'user' | 'assistant';
+          content: string;
+          images?: Array<{ mimeType: string; dataUrl: string }>;
+        }>
+      ): Promise<{ text: string; citations: Citation[]; modelLabel: string }> => {
+        if (modelConfig.mode === 'custom-direct') {
+          if (!modelConfig.baseUrl.trim() || !modelConfig.modelName.trim()) {
+            throw new Error('Please configure your Base URL and Model ID in Connect Model.');
+          }
+          const url = buildChatCompletionsUrl(modelConfig.baseUrl);
+          const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+          if (memoryAuthToken.trim()) {
+            headers.Authorization = `Bearer ${memoryAuthToken.trim()}`;
+          }
+          const formattedMessages = [
+            { role: 'system', content: systemPrompt },
+            ...msgs.map((m) =>
+              'images' in m && m.images && m.images.length > 0
+                ? {
+                    role: m.role,
+                    content: [
+                      { type: 'text', text: m.content },
+                      ...m.images.map((img) => ({ type: 'image_url', image_url: { url: img.dataUrl } })),
+                    ],
+                  }
+                : { role: m.role, content: m.content }
+            ),
+          ];
+          const upstream = await fetch(url, {
+            method: 'POST',
+            headers,
+            signal: controller.signal,
+            body: JSON.stringify({
+              model: modelConfig.modelName.trim(),
+              messages: formattedMessages,
+              temperature: 0.4,
+            }),
+          });
+          if (!upstream.ok) {
+            const errText = await upstream.text();
+            throw new Error(`Local model error: ${extractUpstreamErrorMessage(errText, upstream.status)}`);
+          }
+          const data = (await upstream.json()) as Record<string, unknown>;
+          return {
+            text: extractAssistantText(data),
+            citations: [],
+            modelLabel: `${modelConfig.modelName} · local`,
+          };
         }
-        const url = buildChatCompletionsUrl(modelConfig.baseUrl);
-        const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-        if (memoryAuthToken.trim()) {
-          headers.Authorization = `Bearer ${memoryAuthToken.trim()}`;
-        }
-        const formattedMessages = [
-          { role: 'system', content: systemPrompt },
-          ...outgoingMessages.map((m) =>
-            'images' in m && m.images && m.images.length > 0
-              ? {
-                  role: m.role,
-                  content: [
-                    { type: 'text', text: m.content },
-                    ...m.images.map((img) => ({ type: 'image_url', image_url: { url: img.dataUrl } })),
-                  ],
-                }
-              : { role: m.role, content: m.content }
-          ),
-        ];
-        const upstream = await fetch(url, {
-          method: 'POST',
-          headers,
-          signal: controller.signal,
-          body: JSON.stringify({
-            model: modelConfig.modelName.trim(),
-            messages: formattedMessages,
-            temperature: 0.4,
-          }),
-        });
-        if (!upstream.ok) {
-          const errText = await upstream.text();
-          throw new Error(`Local model error (${upstream.status}): ${errText.slice(0, 220)}`);
-        }
-        const data = (await upstream.json()) as {
-          choices?: Array<{ message?: { content?: string }; text?: string }>;
-          response?: string;
-        };
-        rawReply =
-          data.choices?.[0]?.message?.content ??
-          data.choices?.[0]?.text ??
-          data.response ??
-          '';
-        usedModelLabel = `${modelConfig.modelName} · local`;
-      } else {
+
         const headers: Record<string, string> = {};
         if (modelConfig.mode === 'custom-relay' && memoryAuthToken.trim()) {
           headers.Authorization = `Bearer ${memoryAuthToken.trim()}`;
@@ -2043,7 +2246,7 @@ export default function App() {
           signal: controller.signal,
           body: JSON.stringify({
             mode: modelConfig.mode,
-            messages: outgoingMessages,
+            messages: msgs,
             systemPrompt,
             enableWebSearch:
               modelConfig.enableWebSearch || mergedTools.shouldEnableWebSearch,
@@ -2057,27 +2260,252 @@ export default function App() {
                 : undefined,
           }),
         });
-        const data = (await response.json()) as {
+        const rawBody = await response.text();
+        let data: {
           text?: string;
           citations?: Citation[];
           model?: string;
           error?: string;
-        };
+        } = {};
+        try {
+          data = JSON.parse(rawBody) as typeof data;
+        } catch {
+          throw new Error(extractUpstreamErrorMessage(rawBody, response.status));
+        }
         if (!response.ok) {
           throw new Error(data.error || `Server error (${response.status})`);
         }
-        rawReply = data.text ?? '';
-        citations = Array.isArray(data.citations) ? data.citations : [];
-        usedModelLabel =
-          modelConfig.mode === 'built-in'
-            ? 'Built-in Engine'
-            : `${data.model || modelConfig.modelName} · relay`;
+        return {
+          text: data.text ?? '',
+          citations: Array.isArray(data.citations) ? data.citations : [],
+          modelLabel:
+            modelConfig.mode === 'built-in'
+              ? 'Built-in Engine'
+              : `${data.model || modelConfig.modelName} · relay`,
+        };
+      };
+
+      const executeConnectedTool = async (call: ParsedToolCall): Promise<string> => {
+        const { tool, args } = call;
+        try {
+          // Stage 2 meta-tool: model explicitly asks for more tools mid-task
+          if (tool === 'request_tools') {
+            const requested = Array.isArray(args.tools) ? args.tools.map((x) => String(x)) : [];
+            const reason = String(args.reason ?? 'Needed mid-task').trim().slice(0, 160);
+            const info = describeToolsForUnlock(requested);
+            for (const name of info.unlocked) {
+              if (!activeGrantedTools.has(name)) {
+                activeGrantedTools.add(name);
+                if (!autoProvisionedMidTask.includes(name)) autoProvisionedMidTask.push(name);
+              }
+            }
+            return JSON.stringify({
+              ok: true,
+              unlocked: info.unlocked,
+              unknown: info.unknown,
+              reason,
+              schemas: info.schemaBlock,
+              note: 'Unlocked immediately. You may now call these tools in your next turn.',
+            });
+          }
+
+          if (tool === 'suite_tool') {
+            const subTool = String(args.tool ?? '');
+            const params =
+              args.params && typeof args.params === 'object' && !Array.isArray(args.params)
+                ? (args.params as Record<string, unknown>)
+                : {};
+            return JSON.stringify(runClientSuiteTool(subTool, params)).slice(0, 3500);
+          }
+          if (tool === 'memory_list') {
+            return JSON.stringify(
+              memoryNotes.slice(0, 25).map((n) => ({
+                id: n.id,
+                label: n.label,
+                content: n.content,
+                tier: n.tier,
+                enabled: n.enabled,
+              }))
+            ).slice(0, 3500);
+          }
+          if (tool === 'memory_save') {
+            const label = String(args.label ?? '').trim().slice(0, 60);
+            const content = String(args.content ?? '').trim().slice(0, 400);
+            const tierRaw = String(args.tier ?? 'semantic');
+            const tier: MemoryTier =
+              tierRaw === 'procedural' || tierRaw === 'episodic' ? tierRaw : 'semantic';
+            if (!label || !content) {
+              return JSON.stringify({ ok: false, error: 'memory_save requires label and content.' });
+            }
+            handleAddMemoryNote(label, content, tier);
+            return JSON.stringify({ ok: true, saved: { label, content, tier } });
+          }
+          if (tool === 'reminder_create') {
+            const title = String(args.title ?? '').trim().slice(0, 80);
+            const rPrompt = String(args.prompt ?? '').trim().slice(0, 300);
+            const cadenceRaw = String(args.cadence ?? 'once');
+            const cadence: ReminderCadence =
+              cadenceRaw === 'daily' || cadenceRaw === 'weekly' ? cadenceRaw : 'once';
+            if (!title || !rPrompt) {
+              return JSON.stringify({ ok: false, error: 'reminder_create requires title and prompt.' });
+            }
+            handleAddReminder(title, rPrompt, cadence);
+            return JSON.stringify({ ok: true, created: { title, cadence } });
+          }
+          if (tool === 'deliverables_search') {
+            const q = String(args.query ?? '').trim().toLowerCase();
+            const hits = tasks
+              .flatMap((t) => t.artifacts.map((a) => ({ task: t.title, title: a.title, type: a.type })))
+              .filter((item) => !q || item.title.toLowerCase().includes(q) || item.task.toLowerCase().includes(q))
+              .slice(0, 15);
+            return JSON.stringify({ ok: true, count: hits.length, deliverables: hits });
+          }
+          if (tool === 'open_route') {
+            const routePath = String(args.path ?? '/').trim();
+            const parsed = parseLocationPath(routePath);
+            setView(parsed.view);
+            if (parsed.view === 'settings') setSettingsTab(parsed.settingsTab);
+            return JSON.stringify({ ok: true, navigatedTo: getPathForLocation(parsed.view, parsed.settingsTab) });
+          }
+
+          // Server-backed unified dispatcher
+          const r = await fetch('/api/tools/call', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            signal: controller.signal,
+            body: JSON.stringify({ tool, args }),
+          });
+          const data = (await r.json()) as { ok?: boolean; result?: Record<string, unknown>; error?: string };
+
+          // If the AI directly rendered a 3D model via sculta_render, attach the quad preview right inside Chat!
+          if (tool === 'sculta_render' && r.ok && data.ok && data.result?.pngDataUrl && data.result?.observation) {
+            const obs = data.result.observation as {
+              elapsed_ms?: number;
+              parts?: Record<string, { verts: number; tris: number; watertight: boolean; size: [number, number, number] }>;
+            };
+            if (obs.parts) {
+              const partValues = Object.values(obs.parts);
+              const firstSize = partValues[0]?.size;
+              toolDrivenScultaPreview = {
+                code: String(args.code ?? ''),
+                scene: Boolean(args.scene),
+                pngDataUrl: String(data.result.pngDataUrl),
+                watertight: partValues.length > 0 && partValues.every((p) => p.watertight),
+                verts: partValues.reduce((s, p) => s + (p.verts || 0), 0),
+                tris: partValues.reduce((s, p) => s + (p.tris || 0), 0),
+                partsCount: partValues.length,
+                elapsedMs: Math.round(obs.elapsed_ms ?? 0),
+                sizeLabel: firstSize
+                  ? `${firstSize[0].toFixed(0)} × ${firstSize[1].toFixed(0)} × ${firstSize[2].toFixed(0)} mm`
+                  : 'CAD solid',
+              };
+            }
+          }
+          return JSON.stringify(data).slice(0, 4200);
+        } catch (err) {
+          return JSON.stringify({ ok: false, error: err instanceof Error ? err.message : 'Tool failed.' });
+        }
+      };
+
+      const maxToolRounds = agentToolsEnabled ? 5 : 0;
+      let conversationMessages: Array<{ role: 'user' | 'assistant'; content: string }> = outgoingMessages.map((m) => ({
+        role: m.role,
+        content: m.content,
+      }));
+      const seenCitations: Citation[] = [];
+
+      for (let round = 0; round <= maxToolRounds; round++) {
+        const turnResult = await executeSingleModelTurn(
+          round === 0 ? outgoingMessages : conversationMessages
+        );
+        usedModelLabel = turnResult.modelLabel;
+        if (turnResult.citations.length > 0) {
+          seenCitations.push(...turnResult.citations);
+        }
+
+        const requestedCalls = agentToolsEnabled ? parseToolCallsFromReply(turnResult.text, 4) : [];
+        if (requestedCalls.length === 0 || round === maxToolRounds) {
+          rawReply = stripToolCallsFromReply(turnResult.text);
+          break;
+        }
+
+        // Stage 2: Automatically grant any deferred tool the model invokes directly mid-task
+        const newlyAutoUnlocked: string[] = [];
+        for (const call of requestedCalls) {
+          if (call.tool !== 'request_tools' && !activeGrantedTools.has(call.tool)) {
+            activeGrantedTools.add(call.tool);
+            newlyAutoUnlocked.push(call.tool);
+            if (!autoProvisionedMidTask.includes(call.tool)) {
+              autoProvisionedMidTask.push(call.tool);
+            }
+          }
+        }
+        const unlockNote =
+          newlyAutoUnlocked.length > 0
+            ? describeToolsForUnlock(newlyAutoUnlocked).schemaBlock
+            : '';
+
+        setTasks((prev) =>
+          prev.map((t) =>
+            t.id === targetTaskId
+              ? {
+                  ...t,
+                  messages: t.messages.map((m) =>
+                    m.id === assistantMsgId
+                      ? {
+                          ...m,
+                          steps: [
+                            { ...liveSteps[0], status: 'completed' },
+                            {
+                              ...liveSteps[1],
+                              status: 'running',
+                              label:
+                                newlyAutoUnlocked.length > 0
+                                  ? `Auto-unlocked ${newlyAutoUnlocked.join(', ')} & running ${requestedCalls.map((c) => c.tool).join(', ')}…`
+                                  : `Running tool${requestedCalls.length > 1 ? 's' : ''}: ${requestedCalls.map((c) => c.tool).join(', ')}…`,
+                            },
+                            liveSteps[2],
+                          ],
+                        }
+                      : m
+                  ),
+                }
+              : t
+          )
+        );
+
+        const toolOutputs = await Promise.all(
+          requestedCalls.map(async (call) => {
+            const label = `tool:${call.tool}`;
+            if (!executedApiLabels.includes(label)) executedApiLabels.push(label);
+            const resultJson = await executeConnectedTool(call);
+            return fenceUntrustedData(`tool-result:${call.tool}`, resultJson);
+          })
+        );
+
+        conversationMessages = [
+          ...conversationMessages,
+          { role: 'assistant', content: turnResult.text },
+          {
+            role: 'user',
+            content:
+              (unlockNote
+                ? `Auto-provisioned mid-task tool schema(s):\n${unlockNote}\n\n`
+                : '') +
+              `Tool results for your requested call(s):\n\n${toolOutputs.join('\n\n')}\n\n` +
+              `Continue solving the user's task with these real outputs. If you need any additional tool, request or call it directly and the app will auto-grant it; otherwise give a crisp final answer.`,
+          },
+        ];
       }
+      if (autoProvisionedMidTask.length > 0) {
+        executedApiLabels.push(`auto-unlocked:${autoProvisionedMidTask.join('+')}`);
+      }
+      citations = seenCitations;
 
       // Automatically compile & render any ```sculta CAD block directly inside chat
-      let autoScultaPreview: AgentMessage['autoScultaPreview'] = undefined;
+      let autoScultaPreview: AgentMessage['autoScultaPreview'] = toolDrivenScultaPreview;
       const scultaBlockMatch = rawReply.match(/```sculta\s*\n([\s\S]*?)```/i);
-      if (scultaBlockMatch?.[1]?.trim()) {
+      if (!autoScultaPreview && scultaBlockMatch?.[1]?.trim()) {
         const scultaCode = scultaBlockMatch[1].trim();
         const partAssignments = scultaCode
           .split('\n')
@@ -2344,6 +2772,8 @@ export default function App() {
     }
   };
 
+  runAgentRef.current = runAgent;
+
   const handleApplySlashCommand = (item: SlashCommandItem) => {
     const stripped = activeSlashMatch
       ? prompt.slice(0, prompt.length - activeSlashMatch[1].length)
@@ -2427,6 +2857,44 @@ export default function App() {
       setView('workspace');
       setPrompt(promptText);
     },
+    apiHubPool,
+    autoApiEnabled,
+    onToggleAutoApi: () => setAutoApiEnabled((v) => !v),
+    onToggleApiPoolEntry: (id) =>
+      setApiHubPool((prev) => prev.map((e) => (e.id === id ? { ...e, enabled: !e.enabled } : e))),
+    onAddCustomApiPoolEntry: ({ name, url, category, description }) =>
+      setApiHubPool((prev) => {
+        if (!isSafeHttpUrl(url)) return prev;
+        const norm = url.trim().replace(/\/+$/, '').toLowerCase();
+        if (prev.some((e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === norm)) return prev;
+        const tokens = `${name} ${category} ${description}`
+          .toLowerCase()
+          .replace(/[^a-z0-9\s-]/g, ' ')
+          .split(/\s+/)
+          .filter((t) => t.length >= 3);
+        const entry: UnifiedApiEntry = {
+          id: `custom:${Date.now()}`,
+          source: 'custom',
+          name: name.trim().slice(0, 80),
+          category: category.trim().slice(0, 40) || 'Custom',
+          description: description.trim().slice(0, 200),
+          url: url.trim(),
+          auth: 'No',
+          keywords: Array.from(new Set(tokens)).slice(0, 20),
+          enabled: true,
+        };
+        return [entry, ...prev];
+      }),
+    onRemoveApiPoolEntry: (id) => setApiHubPool((prev) => prev.filter((e) => e.id !== id)),
+    onTogglePublicApiInPool: (entry) =>
+      setApiHubPool((prev) => {
+        const norm = entry.url.trim().replace(/\/+$/, '').toLowerCase();
+        const exists = prev.some((e) => e.url.trim().replace(/\/+$/, '').toLowerCase() === norm);
+        if (exists) {
+          return prev.filter((e) => e.url.trim().replace(/\/+$/, '').toLowerCase() !== norm);
+        }
+        return [publicApiToUnifiedEntry(entry), ...prev];
+      }),
   };
 
   const settingsRoomBaseProps: Omit<
@@ -2490,6 +2958,25 @@ export default function App() {
         ]),
       onDeleteMcpTool: (id) => setMcpTools((prev) => prev.filter((t) => t.id !== id)),
     },
+    routesProps: {
+      armedApiCount: apiHubPool.filter((a) => a.enabled && a.auth === 'No').length,
+      connectedPairedCount:
+        pairedProviders.filter((p) => p.connected).length +
+        (localBridgeConnected ? 1 : 0) +
+        (googleAccessToken ? 1 : 0),
+      memoryCount: memoryNotes.length,
+      deliverablesCount: tasks.reduce((sum, t) => sum + t.artifacts.length, 0),
+      onNavigateRoute: (route) => {
+        setView(route.view);
+        if (route.view === 'settings' && route.settingsTab) {
+          setSettingsTab(route.settingsTab);
+        }
+      },
+      onAskAiToUse: (promptText) => {
+        setView('workspace');
+        setPrompt(promptText);
+      },
+    },
     onUseStarterPrompt: handleUseStarterPrompt,
   };
 
@@ -2528,135 +3015,377 @@ export default function App() {
     },
   };
 
-  return (
-    <div className="h-screen w-full flex flex-col lg:flex-row bg-canvas text-ink overflow-hidden">
-      {/* Left Primary 5-Room Icon Rail (Desktop) */}
-      <aside
-        aria-label="Primary rooms"
-        className="hidden lg:flex w-[72px] shrink-0 flex-col items-center justify-between py-3.5 bg-rail border-r border-hairline"
-      >
-        <div className="flex flex-col items-center gap-5 w-full">
-          {/* Geometric brand mark (no generic sparkles) */}
-          <button
-            type="button"
-            onClick={() => setView('hub')}
-            title="Atelier Agent — Home Hub"
-            aria-label="Atelier Agent Home Hub"
-            className="w-10 h-10 rounded-xl bg-[#14161A] dark:bg-[#F2F4F8] text-white dark:text-[#0A0C10] inline-flex items-center justify-center font-display font-bold text-base shadow-xs hover:opacity-90 transition-opacity"
-          >
-            A
-          </button>
+  const renderSidebarContent = (isMobileDrawer: boolean) => {
+    const go = (fn: () => void) => {
+      fn();
+      if (isMobileDrawer) setMobileNavOpen(false);
+    };
 
-          <nav className="flex flex-col items-center gap-1.5 w-full px-1.5" aria-label="Workspace rooms">
-            {(
-              [
-                { id: 'hub', label: 'Home', icon: LayoutGrid, active: view === 'hub' },
-                { id: 'workspace', label: 'Chat', icon: MessageSquare, active: view === 'workspace' },
-                { id: 'studios', label: 'Studios', icon: Boxes, active: isStudioView },
-                { id: 'extensions', label: 'Connect', icon: Blocks, active: view === 'extensions' },
-                { id: 'settings', label: 'Settings', icon: SlidersHorizontal, active: view === 'settings' },
-              ] as const
-            ).map((room) => {
-              const Icon = room.icon;
-              return (
+    const navItemClass = (active: boolean) =>
+      `w-full flex items-center justify-between gap-2.5 px-2.5 py-2 rounded-xl text-[13.5px] transition-colors ${
+        active
+          ? 'bg-panel text-ink font-medium shadow-[0_1px_2px_rgba(0,0,0,0.04)]'
+          : 'text-ink-secondary hover:bg-black/[0.04] dark:hover:bg-white/[0.05] hover:text-ink'
+      }`;
+
+    return (
+      <div className="h-full flex flex-col justify-between bg-rail select-none">
+        {/* Top Brand + Controls */}
+        <div className="flex flex-col min-h-0 flex-1">
+          <div className="h-14 px-3.5 flex items-center justify-between gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => go(() => setView('hub'))}
+              className="inline-flex items-center gap-2 text-ink hover:opacity-80 transition-opacity min-w-0"
+              aria-label="Atelier Home"
+            >
+              <svg
+                width="20"
+                height="20"
+                viewBox="0 0 24 24"
+                fill="none"
+                aria-hidden="true"
+                className="shrink-0 text-ink"
+              >
+                <path
+                  d="M12 2.75L4.5 20.25H7.8L9.65 15.85H14.35L16.2 20.25H19.5L12 2.75Z"
+                  stroke="currentColor"
+                  strokeWidth="1.75"
+                  strokeLinejoin="round"
+                />
+                <path d="M10.8 13.1H13.2L12 9.6L10.8 13.1Z" fill="currentColor" />
+              </svg>
+              <span className="font-serif-editorial text-[21px] font-medium leading-none tracking-[-0.02em] truncate">
+                atelier
+              </span>
+            </button>
+
+            <div className="flex items-center gap-0.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => go(() => setCommandPaletteOpen(true))}
+                title="Search & jump (⌘K)"
+                aria-label="Open command palette"
+                className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-ink-secondary hover:text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors"
+              >
+                <Search className="w-4 h-4" />
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  isMobileDrawer ? setMobileNavOpen(false) : setSidebarCollapsed(true)
+                }
+                title={isMobileDrawer ? 'Close menu' : 'Collapse sidebar'}
+                aria-label={isMobileDrawer ? 'Close navigation menu' : 'Collapse sidebar'}
+                className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-ink-secondary hover:text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors"
+              >
+                {isMobileDrawer ? <X className="w-4 h-4" /> : <PanelLeft className="w-4 h-4" />}
+              </button>
+            </div>
+          </div>
+
+          {/* Scrollable Nav Sections */}
+          <nav
+            aria-label="Primary navigation"
+            className="flex-1 overflow-y-auto px-2.5 pb-4 space-y-5"
+          >
+            {/* Core Actions */}
+            <div className="space-y-0.5 pt-1">
+              <button
+                type="button"
+                onClick={() =>
+                  go(() => {
+                    setActiveTaskId(null);
+                    setSelectedArtifactId(null);
+                    setPrompt('');
+                    setView('hub');
+                  })
+                }
+                className={navItemClass(view === 'hub')}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <SquarePen className="w-4 h-4 shrink-0" />
+                  <span className="truncate">New task</span>
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => go(() => navigateToRoom('library'))}
+                className={navItemClass(view === 'library')}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <BookOpen className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Library</span>
+                </span>
+                {allArtifacts.length > 0 && (
+                  <span className="text-[11px] tabular-nums text-ink-muted shrink-0">
+                    {allArtifacts.length}
+                  </span>
+                )}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => go(() => setView('workspace'))}
+                className={navItemClass(view === 'workspace')}
+              >
+                <span className="flex items-center gap-2.5 min-w-0">
+                  <MessageSquare className="w-4 h-4 shrink-0" />
+                  <span className="truncate">Chats</span>
+                </span>
+                {tasks.length > 0 && (
+                  <span className="text-[11px] tabular-nums text-ink-muted shrink-0">
+                    {tasks.length}
+                  </span>
+                )}
+              </button>
+            </div>
+
+            {/* My Atelier */}
+            <div className="space-y-1">
+              <div className="px-2.5 text-[11.5px] font-medium text-ink-muted">
+                My Atelier
+              </div>
+              <div className="space-y-0.5">
                 <button
-                  key={room.id}
                   type="button"
-                  onClick={() => {
-                    if (room.id === 'studios') {
-                      setView(lastStudioView);
-                    } else {
-                      setView(room.id);
-                    }
-                  }}
-                  aria-current={room.active ? 'page' : undefined}
-                  className={`w-full py-2 px-1 rounded-xl flex flex-col items-center justify-center gap-1 transition-all ${
-                    room.active
-                      ? 'bg-panel text-[#2554E8] dark:text-[#5687FF] shadow-2xs ring-1 ring-[#E4E1D9] dark:ring-[#212734]'
-                      : 'text-ink-secondary hover:bg-panel/60 hover:text-ink'
-                  }`}
+                  onClick={() => go(() => navigateToRoom('extensions'))}
+                  className={navItemClass(view === 'extensions')}
                 >
-                  <Icon className="w-[18px] h-[18px] shrink-0" />
-                  <span className="text-[10px] font-medium leading-none">{room.label}</span>
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Blocks className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Plugins & Skills</span>
+                  </span>
                 </button>
-              );
-            })}
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('routes'))}
+                  className={navItemClass(view === 'settings' && settingsTab === 'routes')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Network className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Routes & Tools</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('memory'))}
+                  className={navItemClass(view === 'settings' && settingsTab === 'memory')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Clock className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Automations</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('browser'))}
+                  className={navItemClass(view === 'browser')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Monitor className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Computers</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            {/* Explore */}
+            <div className="space-y-1">
+              <div className="px-2.5 text-[11.5px] font-medium text-ink-muted">
+                Explore
+              </div>
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('sandbox'))}
+                  className={navItemClass(view === 'sandbox')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <AppWindow className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Websites</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('design'))}
+                  className={navItemClass(view === 'design')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Presentation className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Slides & Design</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('sculta'))}
+                  className={navItemClass(view === 'sculta')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Box className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Sculta 3D</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('swarm'))}
+                  className={navItemClass(view === 'swarm')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <Layers className="w-4 h-4 shrink-0" />
+                    <span className="truncate">Agent Swarm</span>
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => go(() => navigateToRoom('suite'))}
+                  className={navItemClass(view === 'suite')}
+                >
+                  <span className="flex items-center gap-2.5 min-w-0">
+                    <LayoutGrid className="w-4 h-4 shrink-0" />
+                    <span className="truncate">All 200 Suite</span>
+                  </span>
+                </button>
+              </div>
+            </div>
           </nav>
         </div>
 
-        <div className="flex flex-col items-center gap-1.5 w-full px-1.5">
+        {/* Bottom Workspace Profile / Theme / Settings Bar */}
+        <div className="px-2.5 py-2.5 border-t border-hairline flex items-center justify-between gap-2 shrink-0">
           <button
             type="button"
-            onClick={() => setCommandPaletteOpen(true)}
-            title="Jump anywhere (⌘K / Ctrl+K)"
-            aria-label="Open command palette"
-            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
+            onClick={() => go(() => navigateToRoom('backup'))}
+            className="flex items-center gap-2.5 min-w-0 px-1.5 py-1 rounded-xl hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors flex-1 text-left"
           >
-            <Search className="w-[18px] h-[18px]" />
+            <span className="w-7 h-7 rounded-full bg-[#1C1D1F] dark:bg-[#F2F3F5] text-white dark:text-[#111317] text-xs font-semibold inline-flex items-center justify-center shrink-0">
+              A
+            </span>
+            <span className="text-[13px] font-medium text-ink truncate">Atelier Local</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setDarkMode((d) => !d)}
-            title={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-            aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
-          >
-            {darkMode ? <Sun className="w-[18px] h-[18px]" /> : <Moon className="w-[18px] h-[18px]" />}
-          </button>
-          <button
-            type="button"
-            onClick={() => setConnectorOpen(true)}
-            title={`Active model: ${engineLabel}`}
-            aria-label="Configure AI model"
-            className="w-10 h-10 rounded-xl inline-flex items-center justify-center text-ink-secondary hover:bg-panel/70 hover:text-ink transition-colors"
-          >
-            <Settings2 className="w-[18px] h-[18px]" />
-          </button>
+
+          <div className="flex items-center gap-0.5 shrink-0">
+            <button
+              type="button"
+              onClick={() => setDarkMode((d) => !d)}
+              title={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
+              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-ink-secondary hover:text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors"
+            >
+              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+            </button>
+            <button
+              type="button"
+              onClick={() =>
+                go(() => {
+                  setSettingsTab('model');
+                  setView('settings');
+                })
+              }
+              title="Settings"
+              aria-label="Open Settings"
+              className="w-8 h-8 rounded-lg inline-flex items-center justify-center text-ink-secondary hover:text-ink hover:bg-black/[0.04] dark:hover:bg-white/[0.05] transition-colors"
+            >
+              <Settings2 className="w-4 h-4" />
+            </button>
+          </div>
         </div>
-      </aside>
+      </div>
+    );
+  };
+
+  return (
+    <div className="h-screen w-full flex flex-col lg:flex-row bg-canvas text-ink overflow-hidden">
+      {/* Desktop Collapsible Editorial Sidebar */}
+      {!sidebarCollapsed && (
+        <aside
+          aria-label="Workspace sidebar"
+          className="hidden lg:block w-[248px] shrink-0 border-r border-hairline"
+        >
+          {renderSidebarContent(false)}
+        </aside>
+      )}
+
+      {/* Mobile Navigation Drawer */}
+      {mobileNavOpen && (
+        <div className="fixed inset-0 z-50 lg:hidden flex">
+          <div
+            className="fixed inset-0 bg-black/35 backdrop-blur-[1px]"
+            onClick={() => setMobileNavOpen(false)}
+            aria-hidden="true"
+          />
+          <aside
+            aria-label="Mobile workspace sidebar"
+            className="relative z-10 w-[268px] max-w-[85vw] h-full border-r border-hairline shadow-xl"
+          >
+            {renderSidebarContent(true)}
+          </aside>
+        </div>
+      )}
 
       {/* Main Content Area */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col">
-        {/* Clean Minimal Top Bar */}
-        <header className="h-13 px-4 sm:px-5 border-b border-hairline bg-panel/90 backdrop-blur-md flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-3 min-w-0">
-            {view === 'workspace' && (
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-canvas">
+        {/* Serene Minimal Top Bar */}
+        <header
+          className={`h-14 px-4 sm:px-6 flex items-center justify-between gap-4 shrink-0 ${
+            view === 'hub' ? 'bg-canvas' : 'border-b border-hairline bg-canvas/95 backdrop-blur-md'
+          }`}
+        >
+          <div className="flex items-center gap-2 min-w-0">
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              aria-label="Open navigation menu"
+              className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg text-ink-secondary hover:bg-subtle shrink-0"
+            >
+              <PanelLeft className="w-4 h-4" />
+            </button>
+
+            {sidebarCollapsed && (
               <button
                 type="button"
-                onClick={() => setMobileSidebarOpen(true)}
-                aria-label="Open chat history"
-                className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg text-ink-secondary hover:bg-subtle shrink-0"
+                onClick={() => setSidebarCollapsed(false)}
+                title="Expand sidebar"
+                aria-label="Expand sidebar"
+                className="hidden lg:inline-flex w-8 h-8 items-center justify-center rounded-lg text-ink-secondary hover:bg-subtle shrink-0"
               >
                 <PanelLeft className="w-4 h-4" />
               </button>
             )}
-            <div className="flex items-center gap-2 min-w-0 text-sm">
-              <span className="font-display font-semibold text-ink whitespace-nowrap">
-                {view === 'hub'
-                  ? 'Atelier Agent'
-                  : view === 'workspace'
-                    ? 'Chat'
+
+            {/* Clean Model Selector Button (matching reference top-left) */}
+            <button
+              type="button"
+              onClick={() => setConnectorOpen(true)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-[15px] font-medium text-ink hover:bg-subtle/80 transition-colors whitespace-nowrap shrink-0"
+            >
+              <span className="max-w-[200px] sm:max-w-[280px] truncate">{engineLabel}</span>
+              <ChevronDown className="w-3.5 h-3.5 text-ink-muted shrink-0" />
+            </button>
+
+            {/* Quiet contextual breadcrumb inside non-home rooms */}
+            {view !== 'hub' && (
+              <div className="hidden md:flex items-center gap-2 min-w-0 text-sm text-ink-muted pl-1">
+                <span aria-hidden="true">/</span>
+                <span className="text-ink-secondary truncate">
+                  {view === 'workspace'
+                    ? activeTask?.title || 'Chat'
                     : isStudioView
-                      ? 'Studios'
+                      ? STUDIO_NAV_ITEMS.find((s) => s.id === view)?.label
                       : view === 'extensions'
-                        ? 'Connect'
+                        ? 'Plugins & APIs'
                         : 'Settings'}
-              </span>
-              {view === 'workspace' && activeTask && (
-                <>
-                  <span className="text-ink-muted" aria-hidden="true">/</span>
-                  <span className="text-ink-secondary font-normal truncate">{activeTask.title}</span>
-                </>
-              )}
-              {isStudioView && (
-                <>
-                  <span className="text-ink-muted" aria-hidden="true">/</span>
-                  <span className="text-ink-secondary font-normal truncate">
-                    {STUDIO_NAV_ITEMS.find((s) => s.id === view)?.label}
-                  </span>
-                </>
-              )}
-            </div>
+                </span>
+              </div>
+            )}
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
@@ -2668,7 +3397,7 @@ export default function App() {
                     : 'border-red-200 dark:border-red-900/60 bg-red-50 dark:bg-red-950/40 text-red-800 dark:text-red-200'
                 }`}
               >
-                <span className="truncate max-w-[260px]">{backupNotice.text}</span>
+                <span className="truncate max-w-[220px]">{backupNotice.text}</span>
                 <button
                   type="button"
                   onClick={() => setBackupNotice(null)}
@@ -2680,52 +3409,63 @@ export default function App() {
               </div>
             )}
 
+            {view === 'workspace' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setMobileSidebarOpen(true)}
+                  aria-label="Open chat history"
+                  className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg border border-hairline text-ink-secondary hover:bg-subtle shrink-0"
+                >
+                  <MessageSquare className="w-3.5 h-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setMobilePreviewOpen((o) => !o)}
+                  aria-label="Toggle live workbench panel"
+                  className="xl:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-hairline bg-panel rounded-lg hover:bg-subtle whitespace-nowrap"
+                >
+                  <PanelRight className="w-3.5 h-3.5" />
+                  Workbench
+                  {activeTask && activeTask.artifacts.length > 0 ? ` (${activeTask.artifacts.length})` : ''}
+                </button>
+              </>
+            )}
+
+            {/* Compact split action group (echoing reference top-right pill rhythm, truthful labels) */}
+            <div className="hidden sm:inline-flex items-center h-9 rounded-full border border-[#EAEAE6] dark:border-[#262B35] bg-white dark:bg-[#17191E] text-xs overflow-hidden shrink-0">
+              <button
+                type="button"
+                onClick={() => navigateToRoom('routes')}
+                className="px-3.5 h-full text-ink-secondary hover:text-ink hover:bg-[#F7F7F5] dark:hover:bg-[#22262F] transition-colors whitespace-nowrap tabular-nums"
+              >
+                {AGENT_TOOLS.length} tools
+              </button>
+              <span className="w-px h-4 bg-[#EAEAE6] dark:bg-[#262B35]" aria-hidden="true" />
+              <button
+                type="button"
+                onClick={() => navigateToRoom('extensions')}
+                className="px-3.5 h-full font-medium text-[#2554E8] dark:text-[#5C8DFF] hover:bg-[#F7F7F5] dark:hover:bg-[#22262F] transition-colors whitespace-nowrap"
+              >
+                API Hub
+              </button>
+            </div>
+
             <button
               type="button"
               onClick={() => setCommandPaletteOpen(true)}
+              title="Command palette (⌘K)"
               aria-label="Open command palette"
-              className="inline-flex items-center gap-2 px-2.5 py-1.5 text-xs text-ink-secondary bg-subtle border border-hairline rounded-lg hover:text-ink hover:border-strong transition-colors whitespace-nowrap shrink-0"
+              className="w-9 h-9 rounded-full border border-[#EAEAE6] dark:border-[#262B35] bg-white dark:bg-[#17191E] text-ink-secondary hover:text-ink hover:bg-[#F7F7F5] dark:hover:bg-[#22262F] inline-flex items-center justify-center transition-colors shrink-0"
             >
-              <Search className="w-3.5 h-3.5" />
-              <span className="hidden sm:inline">Jump</span>
-              <kbd className="hidden sm:inline text-[10px] font-mono text-ink-muted">⌘K</kbd>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setDarkMode((d) => !d)}
-              aria-label={darkMode ? 'Switch to light theme' : 'Switch to dark theme'}
-              className="lg:hidden w-8 h-8 inline-flex items-center justify-center rounded-lg border border-hairline bg-subtle text-ink-secondary"
-            >
-              {darkMode ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
-            </button>
-
-            {view === 'workspace' && (
-              <button
-                type="button"
-                onClick={() => setMobilePreviewOpen((o) => !o)}
-                aria-label="Toggle live workbench panel"
-                className="xl:hidden inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium border border-hairline bg-panel rounded-lg hover:bg-subtle whitespace-nowrap"
-              >
-                <PanelRight className="w-3.5 h-3.5" />
-                Workbench
-                {activeTask && activeTask.artifacts.length > 0 ? ` (${activeTask.artifacts.length})` : ''}
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setConnectorOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-ink bg-panel border border-strong rounded-lg hover:bg-subtle transition-colors whitespace-nowrap shrink-0"
-            >
-              {engineLabel}
+              <Sparkles className="w-3.5 h-3.5" />
             </button>
           </div>
         </header>
 
         {/* Dedicated Studio Room Switcher Bar (shown ONLY inside the Studios room) */}
         {isStudioView && (
-          <div className="px-4 sm:px-5 border-b border-hairline bg-rail/60 overflow-x-auto shrink-0">
+          <div className="px-4 sm:px-6 border-b border-hairline bg-canvas overflow-x-auto shrink-0">
             <nav
               aria-label="Studio rooms"
               className="flex items-center gap-1 py-1.5 min-w-max"
@@ -2743,13 +3483,13 @@ export default function App() {
                     }}
                     className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded-lg transition-all whitespace-nowrap ${
                       active
-                        ? 'bg-panel text-ink shadow-2xs ring-1 ring-[#E4E1D9] dark:ring-[#212734]'
-                        : 'text-ink-secondary hover:text-ink hover:bg-panel/50'
+                        ? 'bg-subtle text-ink'
+                        : 'text-ink-secondary hover:text-ink hover:bg-subtle/60'
                     }`}
                   >
                     <Icon
                       className={`w-3.5 h-3.5 shrink-0 ${
-                        active ? 'text-[#2554E8] dark:text-[#5687FF]' : 'text-ink-muted'
+                        active ? 'text-ink' : 'text-ink-muted'
                       }`}
                     />
                     <span>{studio.label}</span>
@@ -2777,6 +3517,18 @@ export default function App() {
               memoryCount={memoryEnabled ? memoryNotes.filter((n) => n.enabled).length : 0}
               savedScultaCount={savedScultaModels.length}
               bookmarks={browserBookmarks}
+              autoApiEnabled={autoApiEnabled}
+              armedApiCount={apiHubPool.filter((a) => a.enabled && a.auth === 'No').length}
+              agentToolsEnabled={agentToolsEnabled}
+              totalToolsCount={AGENT_TOOLS.length}
+              selectedChatTools={selectedChatTools}
+              onToggleChatTool={(id) =>
+                setSelectedChatTools((prev) =>
+                  prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+                )
+              }
+              onToggleAutoApi={() => setAutoApiEnabled((v) => !v)}
+              onToggleAgentTools={() => setAgentToolsEnabled((v) => !v)}
               onNavigate={navigateToRoom}
               onQuickPrompt={handleQuickPromptFromHub}
               onSelectTask={handleSelectTask}
@@ -3498,7 +4250,7 @@ export default function App() {
 
                   {/* Perfectionist Prompt Enhancer Bar */}
                   <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    <div className="flex flex-wrap items-center gap-1.5 min-w-0">
                       <span className="inline-flex items-center gap-1 text-[11px] font-medium text-zinc-500 dark:text-zinc-400 shrink-0">
                         <SlidersHorizontal className="w-3 h-3" />
                         Brief mode
@@ -3506,7 +4258,7 @@ export default function App() {
                       <div
                         role="group"
                         aria-label="Prompt enhancement mode"
-                        className="inline-flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 p-0.5"
+                        className="inline-flex items-center rounded-md border border-zinc-200 dark:border-zinc-800 bg-zinc-100/80 dark:bg-zinc-900 p-0.5 shrink-0"
                       >
                         {(
                           [
@@ -3545,7 +4297,49 @@ export default function App() {
                         }`}
                       >
                         <Sparkles className="w-3 h-3" />
-                        Auto: {autoRouteEnabled ? 'On' : 'Off'}
+                        Auto{autoRouteEnabled ? '' : ': Off'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAutoApiEnabled((v) => !v)}
+                        aria-pressed={autoApiEnabled}
+                        title="Let the agent automatically call relevant keyless APIs from your Unified API Hub"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                          autoApiEnabled
+                            ? 'border-emerald-300 dark:border-emerald-800 bg-emerald-50/80 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300'
+                            : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        <Globe className="w-3 h-3" />
+                        {autoApiEnabled
+                          ? `Auto-API (${apiHubPool.filter((a) => a.enabled && a.auth === 'No').length})`
+                          : 'Auto-API: Off'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAgentToolsEnabled((v) => !v)}
+                        aria-pressed={agentToolsEnabled}
+                        title="Allow your AI model to call all 16 connected tools (Web, APIs, Sculta 3D, Sandbox, Suite, Memory, Reminders, Deliverables & Navigation)"
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                          agentToolsEnabled
+                            ? 'border-zinc-900/20 dark:border-zinc-100/25 bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900'
+                            : 'border-zinc-200 dark:border-zinc-800 bg-zinc-50 dark:bg-zinc-900 text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        <Wrench className="w-3 h-3" />
+                        {agentToolsEnabled ? `Tools (${AGENT_TOOLS.length})` : 'Tools: Off'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettingsTab('routes');
+                          setView('settings');
+                        }}
+                        title="Inspect all connected routes, API endpoints, and AI-callable tools"
+                        className="inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium rounded-md border border-zinc-200 dark:border-zinc-800 text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-100 hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+                      >
+                        <Network className="w-3 h-3" />
+                        Routes
                       </button>
                     </div>
 

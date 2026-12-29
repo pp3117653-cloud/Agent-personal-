@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import {
+  Activity,
   AlertTriangle,
   ArrowLeft,
   ArrowRight,
@@ -9,6 +10,8 @@ import {
   Bookmark,
   Bot,
   Check,
+  ChevronDown,
+  ChevronUp,
   Code2,
   Compass,
   Copy,
@@ -21,10 +24,12 @@ import {
   Link2,
   Loader2,
   Lock,
+  Monitor,
   PanelRightClose,
   PanelRightOpen,
   Play,
   Plus,
+  Radio,
   RotateCw,
   Search,
   Send,
@@ -45,8 +50,18 @@ import {
 import { isSafeHttpUrl } from '../utils/urlGuard';
 import type { BrowserBookmark } from '../utils/workspaceBackup';
 
-type BrowserViewMode = 'reader' | 'agent' | 'structure' | 'markdown';
+type BrowserViewMode = 'reader' | 'live' | 'agent' | 'structure' | 'markdown';
 type CopilotTab = 'ask' | 'mission';
+
+interface LiveLogEntry {
+  id: string;
+  at: string;
+  seq: number;
+  kind: 'connected' | 'changed' | 'unchanged' | 'error' | 'done';
+  summary: string;
+  addedLines?: string[];
+  removedLines?: string[];
+}
 
 interface SearchState {
   query: string;
@@ -190,6 +205,173 @@ export function AgentBrowserView({
   const missionAbortRef = useRef(false);
   const tabCounterRef = useRef(2);
 
+  // Real-time SSE live stream state
+  const [liveActive, setLiveActive] = useState(false);
+  const [liveIntervalSec, setLiveIntervalSec] = useState<number>(10);
+  const [liveStatusText, setLiveStatusText] = useState<string>('');
+  const [liveLogs, setLiveLogs] = useState<LiveLogEntry[]>([]);
+  const [showLiveLog, setShowLiveLog] = useState<boolean>(false);
+  const eventSourceRef = useRef<EventSource | null>(null);
+  const liveTabIdRef = useRef<string | null>(null);
+  const liveCheckCountRef = useRef<number>(0);
+
+  const stopLiveStream = (reason?: string) => {
+    if (eventSourceRef.current) {
+      eventSourceRef.current.close();
+      eventSourceRef.current = null;
+    }
+    liveTabIdRef.current = null;
+    setLiveActive(false);
+    if (reason) {
+      setLiveStatusText(reason);
+    }
+  };
+
+  const startLiveStream = (targetUrl: string, tabId: string, intervalSec = liveIntervalSec) => {
+    stopLiveStream();
+    if (!isSafeHttpUrl(targetUrl)) {
+      setLiveStatusText('Live monitoring requires a public HTTP/HTTPS URL.');
+      return;
+    }
+    liveCheckCountRef.current = 0;
+    setLiveStatusText(`Connecting (${intervalSec}s cadence)…`);
+    setLiveActive(true);
+    setShowLiveLog(true);
+    liveTabIdRef.current = tabId;
+
+    const streamUrl = `/api/browser/stream?url=${encodeURIComponent(targetUrl)}&intervalSec=${intervalSec}`;
+    const es = new EventSource(streamUrl);
+    eventSourceRef.current = es;
+
+    const pushLog = (entry: Omit<LiveLogEntry, 'id'>) => {
+      setLiveLogs((prev) => [
+        { ...entry, id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}` },
+        ...prev,
+      ].slice(0, 40));
+    };
+
+    es.addEventListener('snapshot', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          seq?: number;
+          at?: string;
+          initial?: boolean;
+          changed?: boolean;
+          diff?: { summary?: string; addedLines?: string[]; removedLines?: string[] } | null;
+          snapshot?: AgentPageSnapshot;
+        };
+        const seq = Number(data.seq) || 0;
+        const at = data.at || new Date().toISOString();
+        liveCheckCountRef.current = seq;
+
+        if (data.snapshot && liveTabIdRef.current) {
+          const snap = data.snapshot;
+          const destTabId = liveTabIdRef.current;
+          patchTab(destTabId, (prev) => ({
+            ...prev,
+            title: snap.title || getHostLabel(snap.finalUrl),
+            status: 'page',
+            snapshot: snap,
+            error: null,
+          }));
+        }
+
+        if (data.initial) {
+          setLiveStatusText(`Live · check #${seq}`);
+          pushLog({
+            seq,
+            at,
+            kind: 'connected',
+            summary: 'Live stream connected — baseline snapshot captured',
+          });
+        } else if (data.changed) {
+          const summary = data.diff?.summary || 'Page updated';
+          setLiveStatusText(`Updated · check #${seq} (${summary})`);
+          pushLog({
+            seq,
+            at,
+            kind: 'changed',
+            summary,
+            addedLines: data.diff?.addedLines ?? [],
+            removedLines: data.diff?.removedLines ?? [],
+          });
+        }
+      } catch {
+        // Ignore malformed SSE payload safely.
+      }
+    });
+
+    es.addEventListener('heartbeat', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          seq?: number;
+          at?: string;
+          fetchTimeMs?: number;
+        };
+        const seq = Number(data.seq) || 0;
+        liveCheckCountRef.current = seq;
+        setLiveStatusText(`Live · check #${seq} · no change`);
+        pushLog({
+          seq,
+          at: data.at || new Date().toISOString(),
+          kind: 'unchanged',
+          summary: `No changes (${data.fetchTimeMs ?? 0}ms)`,
+        });
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('stream_error', (ev) => {
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as {
+          seq?: number;
+          at?: string;
+          error?: string;
+        };
+        const seq = Number(data.seq) || 0;
+        const msg = data.error || 'Temporary fetch error.';
+        setLiveStatusText(`Stream notice · check #${seq}`);
+        pushLog({ seq, at: data.at || new Date().toISOString(), kind: 'error', summary: msg });
+      } catch {
+        // ignore
+      }
+    });
+
+    es.addEventListener('done', (ev) => {
+      let reason = 'Live session reached its 5-minute limit.';
+      try {
+        const data = JSON.parse((ev as MessageEvent).data) as { reason?: string };
+        if (data.reason) reason = data.reason;
+      } catch {
+        // ignore
+      }
+      pushLog({ seq: liveCheckCountRef.current, at: new Date().toISOString(), kind: 'done', summary: reason });
+      stopLiveStream('Session ended');
+    });
+
+    es.onerror = () => {
+      if (eventSourceRef.current === es) {
+        pushLog({
+          seq: liveCheckCountRef.current,
+          at: new Date().toISOString(),
+          kind: 'error',
+          summary: 'Connection interrupted. Click Go Live to reconnect.',
+        });
+        stopLiveStream('Disconnected');
+      }
+    };
+  };
+
+  useEffect(() => {
+    return () => {
+      if (eventSourceRef.current) {
+        eventSourceRef.current.close();
+        eventSourceRef.current = null;
+      }
+    };
+  }, []);
+
   const activeTab = useMemo(
     () => tabs.find((t) => t.id === activeTabId) ?? tabs[0],
     [tabs, activeTabId]
@@ -200,7 +382,15 @@ export function AgentBrowserView({
   };
 
   useEffect(() => {
+    if (liveActive && liveTabIdRef.current && liveTabIdRef.current !== activeTabId) {
+      stopLiveStream('Paused (switched tab)');
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [activeTabId]);
+
+  useEffect(() => {
     if (initialUrl?.url) {
+      stopLiveStream();
       void fetchPageIntoTab(activeTabId, initialUrl.url, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -239,6 +429,9 @@ export function AgentBrowserView({
     targetUrl: string,
     pushHistory = true
   ): Promise<AgentPageSnapshot | null> => {
+    if (liveActive && liveTabIdRef.current === tabId) {
+      stopLiveStream();
+    }
     patchTab(tabId, (prev) => ({
       ...prev,
       addressInput: targetUrl,
@@ -297,6 +490,9 @@ export function AgentBrowserView({
   };
 
   const runSearchIntoTab = async (tabId: string, query: string): Promise<SearchState | null> => {
+    if (liveActive && liveTabIdRef.current === tabId) {
+      stopLiveStream();
+    }
     patchTab(tabId, (prev) => ({
       ...prev,
       addressInput: query,
@@ -370,6 +566,9 @@ export function AgentBrowserView({
   };
 
   const handleCloseTab = (tabId: string) => {
+    if (liveActive && liveTabIdRef.current === tabId) {
+      stopLiveStream();
+    }
     if (tabs.length === 1) {
       const reset = createEmptyTab(tabCounterRef.current++);
       setTabs([reset]);
@@ -410,6 +609,7 @@ export function AgentBrowserView({
   };
 
   const handleGoHome = () => {
+    stopLiveStream();
     patchTab(activeTab.id, (prev) => ({
       ...prev,
       title: 'New Tab',
@@ -741,44 +941,100 @@ export function AgentBrowserView({
 
       {/* Page Mode Sub-Toolbar */}
       {activeTab.status === 'page' && activeTab.snapshot && (
-        <div className="px-3 sm:px-4 py-2 bg-zinc-50/90 dark:bg-[#0D1016] border-b border-zinc-200/80 dark:border-zinc-800/80 flex flex-wrap items-center justify-between gap-2 shrink-0">
-          <div className="flex items-center gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg">
-            {(
-              [
-                { id: 'reader' as const, label: 'Reader', icon: BookOpen },
-                { id: 'agent' as const, label: `Agent View (${activeTab.snapshot.elements.length})`, icon: Bot },
-                { id: 'structure' as const, label: 'Structure', icon: Layers },
-                { id: 'markdown' as const, label: 'Markdown', icon: Code2 },
-              ] as const
-            ).map((mode) => {
-              const Icon = mode.icon;
-              const active = viewMode === mode.id;
-              return (
+        <div className="bg-zinc-50/90 dark:bg-[#0D1016] border-b border-zinc-200/80 dark:border-zinc-800/80 shrink-0">
+          <div className="px-3 sm:px-4 py-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1 bg-zinc-200/60 dark:bg-zinc-900 p-0.5 rounded-lg flex-wrap">
+              {(
+                [
+                  { id: 'reader' as const, label: 'Reader', icon: BookOpen },
+                  { id: 'live' as const, label: 'Live Frame', icon: Monitor },
+                  { id: 'agent' as const, label: `Agent View (${activeTab.snapshot.elements.length})`, icon: Bot },
+                  { id: 'structure' as const, label: 'Structure', icon: Layers },
+                  { id: 'markdown' as const, label: 'Markdown', icon: Code2 },
+                ] as const
+              ).map((mode) => {
+                const Icon = mode.icon;
+                const active = viewMode === mode.id;
+                return (
+                  <button
+                    key={mode.id}
+                    type="button"
+                    onClick={() => setViewMode(mode.id)}
+                    className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-all whitespace-nowrap ${
+                      active
+                        ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-2xs'
+                        : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                    }`}
+                  >
+                    <Icon className="w-3.5 h-3.5" />
+                    {mode.label}
+                  </button>
+                );
+              })}
+            </div>
+
+            <div className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 flex-wrap">
+              {/* Real-Time SSE Live Monitor Controls */}
+              <div className="inline-flex items-center gap-1">
                 <button
-                  key={mode.id}
                   type="button"
-                  onClick={() => setViewMode(mode.id)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md transition-all whitespace-nowrap ${
-                    active
-                      ? 'bg-white dark:bg-zinc-800 text-zinc-900 dark:text-zinc-50 shadow-2xs'
-                      : 'text-zinc-600 dark:text-zinc-400 hover:text-zinc-900 dark:hover:text-zinc-200'
+                  onClick={() => {
+                    if (liveActive) {
+                      stopLiveStream('Stopped');
+                    } else if (activeTab.snapshot) {
+                      startLiveStream(activeTab.snapshot.finalUrl, activeTab.id, liveIntervalSec);
+                    }
+                  }}
+                  aria-pressed={liveActive}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-xs font-semibold transition-colors whitespace-nowrap ${
+                    liveActive
+                      ? 'border-emerald-300 dark:border-emerald-700 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'
+                      : 'border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:border-blue-400 dark:hover:border-blue-600'
                   }`}
                 >
-                  <Icon className="w-3.5 h-3.5" />
-                  {mode.label}
+                  <Radio className={`w-3 h-3 ${liveActive ? 'animate-pulse text-emerald-600 dark:text-emerald-400' : ''}`} />
+                  {liveActive ? 'Stop Live' : 'Go Live'}
                 </button>
-              );
-            })}
-          </div>
+                <select
+                  value={liveIntervalSec}
+                  onChange={(e) => {
+                    const nextSec = Number(e.target.value);
+                    setLiveIntervalSec(nextSec);
+                    if (liveActive && activeTab.snapshot) {
+                      startLiveStream(activeTab.snapshot.finalUrl, activeTab.id, nextSec);
+                    }
+                  }}
+                  aria-label="Live refresh interval"
+                  className="px-1.5 py-1 text-[11px] font-mono rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-300"
+                >
+                  <option value={5}>5s</option>
+                  <option value={10}>10s</option>
+                  <option value={15}>15s</option>
+                  <option value={30}>30s</option>
+                  <option value={60}>60s</option>
+                </select>
+                {(liveActive || liveLogs.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={() => setShowLiveLog((s) => !s)}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-[11px] text-zinc-600 dark:text-zinc-300 hover:bg-zinc-100 dark:hover:bg-zinc-800 whitespace-nowrap"
+                  >
+                    <Activity className="w-3 h-3 text-blue-600 dark:text-blue-400" />
+                    <span className="font-mono tabular-nums">
+                      {liveStatusText || `${liveLogs.length} log`}
+                    </span>
+                    {showLiveLog ? <ChevronUp className="w-3 h-3" /> : <ChevronDown className="w-3 h-3" />}
+                  </button>
+                )}
+              </div>
 
-          <div className="flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400 flex-wrap">
-            <span className="font-mono tabular-nums text-[11px]">
-              HTTP {activeTab.snapshot.status} · {activeTab.snapshot.fetchTimeMs}ms · ~
-              {activeTab.snapshot.estimatedTokens.toLocaleString()} tok
-              {activeTab.snapshot.tokenSavingsPct > 0
-                ? ` (${activeTab.snapshot.tokenSavingsPct}% smaller)`
-                : ''}
-            </span>
+              <span className="font-mono tabular-nums text-[11px]">
+                HTTP {activeTab.snapshot.status} · {activeTab.snapshot.fetchTimeMs}ms · ~
+                {activeTab.snapshot.estimatedTokens.toLocaleString()} tok
+                {activeTab.snapshot.tokenSavingsPct > 0
+                  ? ` (${activeTab.snapshot.tokenSavingsPct}% smaller)`
+                  : ''}
+              </span>
             {activeTab.snapshot.injectionSignals.length > 0 ? (
               <span className="inline-flex items-center gap-1 text-amber-700 dark:text-amber-300 font-medium">
                 <AlertTriangle className="w-3.5 h-3.5" />
@@ -849,6 +1105,83 @@ export function AgentBrowserView({
               </a>
             )}
           </div>
+          </div>
+
+          {/* Real-Time Diff Log Drawer */}
+          {showLiveLog && (
+            <div className="px-3 sm:px-4 py-2.5 border-t border-zinc-200/80 dark:border-zinc-800/80 bg-white/90 dark:bg-[#0B0E14] max-h-48 overflow-y-auto">
+              <div className="flex items-center justify-between mb-1.5">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-zinc-500 flex items-center gap-1.5">
+                  <Activity className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                  Live Diff Stream ({liveLogs.length})
+                </span>
+                <div className="flex items-center gap-3 text-[11px]">
+                  {liveLogs.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setLiveLogs([])}
+                      className="text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                    >
+                      Clear
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setShowLiveLog(false)}
+                    className="text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    Hide
+                  </button>
+                </div>
+              </div>
+              {liveLogs.length === 0 ? (
+                <p className="text-xs text-zinc-500">Waiting for first live check…</p>
+              ) : (
+                <ul className="space-y-1.5">
+                  {liveLogs.map((entry) => (
+                    <li
+                      key={entry.id}
+                      className="text-xs border-b border-zinc-100 dark:border-zinc-800/70 pb-1.5 last:border-b-0 last:pb-0 space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span
+                          className={`font-medium ${
+                            entry.kind === 'changed'
+                              ? 'text-blue-700 dark:text-blue-400'
+                              : entry.kind === 'error'
+                                ? 'text-amber-700 dark:text-amber-400'
+                                : entry.kind === 'connected'
+                                  ? 'text-emerald-700 dark:text-emerald-400'
+                                  : 'text-zinc-600 dark:text-zinc-400'
+                          }`}
+                        >
+                          {entry.seq > 0 ? `#${entry.seq} · ` : ''}
+                          {entry.summary}
+                        </span>
+                        <span className="font-mono text-[10px] text-zinc-400 shrink-0 tabular-nums">
+                          {new Date(entry.at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' })}
+                        </span>
+                      </div>
+                      {entry.addedLines && entry.addedLines.length > 0 && (
+                        <div className="font-mono text-[11px] bg-emerald-50/70 dark:bg-emerald-950/30 text-emerald-800 dark:text-emerald-300 px-2 py-1 rounded space-y-0.5">
+                          {entry.addedLines.slice(0, 4).map((line, i) => (
+                            <div key={i} className="truncate">+ {line}</div>
+                          ))}
+                        </div>
+                      )}
+                      {entry.removedLines && entry.removedLines.length > 0 && (
+                        <div className="font-mono text-[11px] bg-red-50/70 dark:bg-red-950/30 text-red-800 dark:text-red-300 px-2 py-1 rounded space-y-0.5">
+                          {entry.removedLines.slice(0, 4).map((line, i) => (
+                            <div key={i} className="truncate">− {line}</div>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -1121,6 +1454,33 @@ export function AgentBrowserView({
                     </ReactMarkdown>
                   </div>
                 </article>
+              )}
+
+              {/* Sandboxed Live Frame Mode */}
+              {viewMode === 'live' && isSafeHttpUrl(activeTab.snapshot.finalUrl) && (
+                <div className="bg-white dark:bg-[#11141B] border border-zinc-200/85 dark:border-zinc-800/85 rounded-2xl overflow-hidden flex flex-col">
+                  <div className="px-4 py-2.5 border-b border-zinc-200/80 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-600 dark:text-zinc-400">
+                    <span className="truncate">
+                      Sandboxed live frame for <span className="font-mono text-zinc-800 dark:text-zinc-200">{activeTab.snapshot.finalUrl}</span>.
+                      Some websites block embedding (<code className="font-mono text-[11px]">X-Frame-Options</code>) — if blank, switch to <strong>Reader</strong> and click <strong>Go Live</strong> for real-time updates.
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setViewMode('reader')}
+                      className="px-2.5 py-1 rounded-md border border-zinc-200 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 font-medium hover:bg-zinc-100 dark:hover:bg-zinc-800 shrink-0"
+                    >
+                      Back to Reader
+                    </button>
+                  </div>
+                  <iframe
+                    key={activeTab.snapshot.finalUrl}
+                    src={activeTab.snapshot.finalUrl}
+                    title={`Live frame: ${activeTab.snapshot.title}`}
+                    sandbox="allow-scripts allow-forms allow-popups"
+                    referrerPolicy="no-referrer"
+                    className="w-full h-[68vh] min-h-[460px] bg-white border-0"
+                  />
+                </div>
               )}
 
               {/* Agent View Mode ([ref=eN]) */}

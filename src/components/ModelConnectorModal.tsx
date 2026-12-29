@@ -16,13 +16,21 @@ import {
   Link2,
   Box,
   Sparkles,
+  RefreshCw,
 } from 'lucide-react';
 import type { ModelConfig, ModelMode } from '../types/agent';
 import {
   UNIVERSAL_AGENT_SYSTEM_PROMPT,
   SYSTEM_INSTRUCTION_PROFILES,
 } from '../utils/agentSystemPrompt';
-import { buildChatCompletionsUrl } from '../utils/urlGuard';
+import {
+  buildChatCompletionsUrl,
+  buildModelsListUrl,
+  extractModelIds,
+  extractUpstreamErrorMessage,
+  isLocalOrPrivateUrl,
+  normalizeCustomEndpointInput,
+} from '../utils/urlGuard';
 
 interface ModelConnectorModalProps {
   open: boolean;
@@ -34,6 +42,12 @@ interface ModelConnectorModalProps {
 }
 
 const HOSTED_PRESETS = [
+  {
+    id: 'gemini',
+    label: 'Gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',
+    modelName: 'gemini-2.5-flash',
+  },
   { id: 'openai', label: 'OpenAI', baseUrl: 'https://api.openai.com/v1', modelName: 'gpt-4o-mini' },
   {
     id: 'openrouter',
@@ -52,6 +66,12 @@ const HOSTED_PRESETS = [
     label: 'DeepSeek',
     baseUrl: 'https://api.deepseek.com/v1',
     modelName: 'deepseek-chat',
+  },
+  {
+    id: 'mistral',
+    label: 'Mistral',
+    baseUrl: 'https://api.mistral.ai/v1',
+    modelName: 'mistral-small-latest',
   },
 ] as const;
 
@@ -82,12 +102,15 @@ export function ModelConnectorModal({
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [showPromptPreview, setShowPromptPreview] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [fetchingModels, setFetchingModels] = useState(false);
+  const [availableModels, setAvailableModels] = useState<string[]>([]);
   const [testResult, setTestResult] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
     if (open) {
       setDraft(config);
       setTestResult(null);
+      setAvailableModels([]);
       setShowApiKey(false);
     }
   }, [open, config]);
@@ -96,6 +119,7 @@ export function ModelConnectorModal({
 
   const setMode = (mode: ModelMode) => {
     setTestResult(null);
+    setAvailableModels([]);
     setDraft((prev) => ({
       ...prev,
       mode,
@@ -111,6 +135,7 @@ export function ModelConnectorModal({
 
   const applyPreset = (baseUrl: string, modelName: string, mode: ModelMode) => {
     setTestResult(null);
+    setAvailableModels([]);
     setDraft((prev) => ({
       ...prev,
       mode,
@@ -137,6 +162,98 @@ export function ModelConnectorModal({
     }
   };
 
+  const normalizedBaseUrl = normalizeCustomEndpointInput(draft.baseUrl);
+  const looksLocal = Boolean(normalizedBaseUrl) && isLocalOrPrivateUrl(normalizedBaseUrl);
+  const resolvedChatUrl = normalizedBaseUrl ? buildChatCompletionsUrl(normalizedBaseUrl) : '';
+
+  const handleFetchModels = async () => {
+    if (!normalizedBaseUrl) {
+      setTestResult({ ok: false, msg: 'Enter a Base URL first so we can load available models.' });
+      return;
+    }
+
+    setFetchingModels(true);
+    setTestResult(null);
+    try {
+      const cleanKey = sanitizeApiKeyInput(memoryAuthToken);
+      const headers: Record<string, string> = {};
+      if (cleanKey) {
+        headers.Authorization = `Bearer ${cleanKey}`;
+      }
+
+      if (draft.mode === 'custom-direct') {
+        const modelsUrl = buildModelsListUrl(normalizedBaseUrl);
+        let res = await fetch(modelsUrl, { method: 'GET', headers });
+        if (!res.ok && res.status === 404) {
+          try {
+            const origin = new URL(normalizedBaseUrl).origin;
+            res = await fetch(`${origin}/api/tags`, { method: 'GET', headers });
+          } catch {
+            // keep original response
+          }
+        }
+        const raw = await res.text();
+        if (!res.ok) {
+          throw new Error(extractUpstreamErrorMessage(raw, res.status));
+        }
+        const parsed = JSON.parse(raw) as unknown;
+        const models = extractModelIds(parsed);
+        setAvailableModels(models);
+        if (models.length > 0 && !models.includes(draft.modelName.trim())) {
+          setDraft((p) => ({ ...p, modelName: models[0] }));
+        }
+        setTestResult({
+          ok: models.length > 0,
+          msg:
+            models.length > 0
+              ? `Loaded ${models.length} local model${models.length === 1 ? '' : 's'}. Pick one below.`
+              : 'Connected, but no models were listed. Type your Model ID manually.',
+        });
+        return;
+      }
+
+      const res = await fetch('/api/agent/list-models', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          baseUrl: normalizedBaseUrl,
+          headers,
+        }),
+      });
+      const raw = await res.text();
+      let data: { ok?: boolean; models?: string[]; message?: string; error?: string };
+      try {
+        data = JSON.parse(raw) as typeof data;
+      } catch {
+        throw new Error('Server returned an unexpected response while fetching models. Try again.');
+      }
+      if (!res.ok || !data.ok) {
+        throw new Error(data.error || `Failed to fetch models (HTTP ${res.status}).`);
+      }
+      const models = Array.isArray(data.models) ? data.models : [];
+      setAvailableModels(models);
+      if (models.length > 0 && !models.includes(draft.modelName.trim())) {
+        setDraft((p) => ({ ...p, modelName: models[0] }));
+      }
+      setTestResult({
+        ok: true,
+        msg: data.message || `Loaded ${models.length} models.`,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Unable to fetch models.';
+      if (draft.mode === 'custom-direct' && !looksLocal && /failed to fetch|networkerror/i.test(msg)) {
+        setTestResult({
+          ok: false,
+          msg: 'Browser blocked direct access (CORS). Switch to "API Key Provider" above to relay public HTTPS APIs cleanly.',
+        });
+      } else {
+        setTestResult({ ok: false, msg });
+      }
+    } finally {
+      setFetchingModels(false);
+    }
+  };
+
   const handleTest = async () => {
     setTesting(true);
     setTestResult(null);
@@ -153,7 +270,7 @@ export function ModelConnectorModal({
         return;
       }
 
-      if (!draft.baseUrl.trim() || !draft.modelName.trim()) {
+      if (!normalizedBaseUrl || !draft.modelName.trim()) {
         setTestResult({ ok: false, msg: 'Enter both a Base URL and a Model ID first.' });
         return;
       }
@@ -165,20 +282,27 @@ export function ModelConnectorModal({
       }
 
       if (draft.mode === 'custom-direct') {
-        const url = buildChatCompletionsUrl(draft.baseUrl);
-        const res = await fetch(url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...headers },
-          body: JSON.stringify({
-            model: draft.modelName.trim(),
-            messages: [{ role: 'user', content: 'Reply with OK.' }],
-            max_tokens: 16,
-          }),
-        });
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} — ensure your local server allows CORS.`);
+        const url = buildChatCompletionsUrl(normalizedBaseUrl);
+        const callLocal = (extra: Record<string, unknown>) =>
+          fetch(url, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...headers },
+            body: JSON.stringify({
+              model: draft.modelName.trim(),
+              messages: [{ role: 'user', content: 'Reply with OK.' }],
+              ...extra,
+            }),
+          });
+        let res = await callLocal({ max_tokens: 16 });
+        let body = await res.text();
+        if (!res.ok && res.status === 400 && /max_completion_tokens|unsupported.*max_tokens/i.test(body)) {
+          res = await callLocal({ max_completion_tokens: 64 });
+          body = await res.text();
         }
-        setTestResult({ ok: true, msg: 'Connected directly to your local model server.' });
+        if (!res.ok) {
+          throw new Error(extractUpstreamErrorMessage(body, res.status));
+        }
+        setTestResult({ ok: true, msg: `Connected directly to ${draft.modelName.trim()}.` });
         return;
       }
 
@@ -186,21 +310,32 @@ export function ModelConnectorModal({
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          baseUrl: draft.baseUrl.trim(),
+          baseUrl: normalizedBaseUrl,
           modelName: draft.modelName.trim(),
           headers,
         }),
       });
-      const data = (await res.json()) as { ok?: boolean; message?: string; error?: string };
+      const raw = await res.text();
+      let data: { ok?: boolean; message?: string; error?: string };
+      try {
+        data = JSON.parse(raw) as typeof data;
+      } catch {
+        throw new Error(`Endpoint check returned an unexpected response (HTTP ${res.status}).`);
+      }
       setTestResult({
         ok: Boolean(data.ok),
         msg: data.ok ? data.message || 'Connected successfully.' : data.error || 'Connection failed.',
       });
     } catch (err) {
-      setTestResult({
-        ok: false,
-        msg: err instanceof Error ? err.message : 'Unable to reach model endpoint.',
-      });
+      const msg = err instanceof Error ? err.message : 'Unable to reach model endpoint.';
+      if (draft.mode === 'custom-direct' && !looksLocal && /failed to fetch|networkerror/i.test(msg)) {
+        setTestResult({
+          ok: false,
+          msg: 'Browser blocked direct access (CORS). Switch to "API Key Provider" above so the server relays this URL.',
+        });
+      } else {
+        setTestResult({ ok: false, msg });
+      }
     } finally {
       setTesting(false);
     }
@@ -213,7 +348,7 @@ export function ModelConnectorModal({
     }
     onSave({
       ...draft,
-      baseUrl: draft.baseUrl.trim(),
+      baseUrl: normalizeCustomEndpointInput(draft.baseUrl),
       modelName: draft.modelName.trim(),
     });
     onClose();
@@ -379,9 +514,41 @@ export function ModelConnectorModal({
                         : 'https://api.openai.com/v1'
                     }
                     value={draft.baseUrl}
-                    onChange={(e) => setDraft((p) => ({ ...p, baseUrl: e.target.value }))}
+                    onChange={(e) => {
+                      setDraft((p) => ({ ...p, baseUrl: e.target.value }));
+                      if (availableModels.length > 0) setAvailableModels([]);
+                    }}
                     className="w-full px-3.5 py-2.5 text-xs font-mono rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0B0D11] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 transition-shadow"
                   />
+                  {resolvedChatUrl && (
+                    <p className="text-[10px] font-mono text-zinc-500 dark:text-zinc-400 mt-1 break-all">
+                      Calls: {resolvedChatUrl}
+                    </p>
+                  )}
+                  {draft.mode === 'custom-relay' && looksLocal && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-400">
+                      <span>Localhost URLs need direct browser mode.</span>
+                      <button
+                        type="button"
+                        onClick={() => setMode('custom-direct')}
+                        className="font-semibold underline underline-offset-2 shrink-0"
+                      >
+                        Switch to Local Model
+                      </button>
+                    </div>
+                  )}
+                  {draft.mode === 'custom-direct' && normalizedBaseUrl && !looksLocal && (
+                    <div className="mt-1.5 flex items-center justify-between gap-2 text-[11px] text-amber-700 dark:text-amber-400">
+                      <span>Public APIs usually need server relay to avoid CORS blocks.</span>
+                      <button
+                        type="button"
+                        onClick={() => setMode('custom-relay')}
+                        className="font-semibold underline underline-offset-2 shrink-0"
+                      >
+                        Switch to API Key Provider
+                      </button>
+                    </div>
+                  )}
                 </div>
 
                 <div>
@@ -425,21 +592,56 @@ export function ModelConnectorModal({
                 </div>
 
                 <div>
-                  <label
-                    htmlFor="custom-model-name"
-                    className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200 mb-1.5"
-                  >
-                    <Box className="w-3.5 h-3.5 text-zinc-400" />
-                    Model ID
-                  </label>
+                  <div className="flex items-center justify-between gap-2 mb-1.5">
+                    <label
+                      htmlFor="custom-model-name"
+                      className="flex items-center gap-1.5 text-xs font-semibold text-zinc-800 dark:text-zinc-200"
+                    >
+                      <Box className="w-3.5 h-3.5 text-zinc-400" />
+                      Model ID
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => void handleFetchModels()}
+                      disabled={fetchingModels || !normalizedBaseUrl}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-md border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-zinc-900 text-zinc-700 dark:text-zinc-200 hover:bg-zinc-100 dark:hover:bg-zinc-800 disabled:opacity-50 transition-colors"
+                    >
+                      <RefreshCw className={`w-3 h-3 ${fetchingModels ? 'animate-spin' : ''}`} />
+                      {fetchingModels ? 'Fetching…' : 'Fetch Models'}
+                    </button>
+                  </div>
                   <input
                     id="custom-model-name"
                     type="text"
-                    placeholder="e.g. gpt-4o-mini, llama-3.3-70b-versatile, deepseek-chat"
+                    placeholder="e.g. gpt-4o-mini, gemini-2.5-flash, llama-3.3-70b-versatile"
                     value={draft.modelName}
                     onChange={(e) => setDraft((p) => ({ ...p, modelName: e.target.value }))}
                     className="w-full px-3.5 py-2.5 text-xs font-mono rounded-lg border border-zinc-300 dark:border-zinc-700 bg-white dark:bg-[#0B0D11] text-zinc-900 dark:text-zinc-100 placeholder:text-zinc-400 focus:outline-none focus:ring-2 focus:ring-blue-500/40 focus:border-blue-500 transition-shadow"
                   />
+                  {availableModels.length > 0 && (
+                    <div className="mt-2">
+                      <label htmlFor="fetched-model-picker" className="sr-only">
+                        Select fetched model
+                      </label>
+                      <select
+                        id="fetched-model-picker"
+                        value={availableModels.includes(draft.modelName.trim()) ? draft.modelName.trim() : ''}
+                        onChange={(e) => {
+                          if (e.target.value) {
+                            setDraft((p) => ({ ...p, modelName: e.target.value }));
+                          }
+                        }}
+                        className="w-full px-3 py-2 text-xs font-mono rounded-lg border border-blue-300 dark:border-blue-800 bg-blue-50/50 dark:bg-blue-950/30 text-zinc-900 dark:text-zinc-100 focus:outline-none focus:ring-2 focus:ring-blue-500/40"
+                      >
+                        <option value="">Choose from {availableModels.length} fetched models…</option>
+                        {availableModels.map((modelId) => (
+                          <option key={modelId} value={modelId}>
+                            {modelId}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 </div>
               </div>
             </div>

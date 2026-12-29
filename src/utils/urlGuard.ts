@@ -42,12 +42,52 @@ export function isIpPrivateOrLocal(rawIp: string): boolean {
 }
 
 /**
+ * Normalizes a user-typed endpoint URL without changing invalid schemes.
+ * Only prepends https:// (or http:// for localhost) when no scheme is present
+ * and the value looks like a hostname.
+ */
+export function normalizeCustomEndpointInput(rawUrl: string): string {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return '';
+  if (/^[a-z][a-z0-9+.-]*:/i.test(trimmed)) return trimmed;
+  if (/^localhost(:\d+)?(\/|$)/i.test(trimmed) || /^127\.0\.0\.1(:\d+)?(\/|$)/.test(trimmed)) {
+    return `http://${trimmed}`;
+  }
+  if (/^[a-z0-9.-]+\.[a-z]{2,}(:\d+)?(\/|$)/i.test(trimmed)) {
+    return `https://${trimmed}`;
+  }
+  return trimmed;
+}
+
+/**
+ * Checks whether a URL targets loopback, private LAN, or cloud metadata hosts.
+ */
+export function isLocalOrPrivateUrl(rawUrl: string): boolean {
+  const normalized = normalizeCustomEndpointInput(rawUrl);
+  try {
+    const parsed = new URL(normalized);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host === 'metadata.google.internal' ||
+      host === 'metadata' ||
+      isIpv4PrivateOrLocal(host) ||
+      isIpv6PrivateOrLocal(host)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Validates a user-supplied custom model base URL for server-side relay.
  * Allows only public http/https endpoints and blocks loopback, private LAN,
  * and cloud metadata targets.
  */
 export function validateExternalEndpointUrl(rawUrl: string): UrlValidationResult {
-  const trimmed = rawUrl.trim();
+  const trimmed = normalizeCustomEndpointInput(rawUrl);
   if (!trimmed) {
     return { valid: false, error: 'Please enter a base URL for your model endpoint.' };
   }
@@ -76,7 +116,7 @@ export function validateExternalEndpointUrl(rawUrl: string): UrlValidationResult
     return {
       valid: false,
       error:
-        'Local or private network addresses cannot be relayed through the server. Switch connection mode to "Browser Direct" for local Ollama or LM Studio servers.',
+        'Local or private network addresses cannot be relayed through the server. Switch connection mode to "Local Model" for Ollama or LM Studio servers.',
     };
   }
 
@@ -97,12 +137,139 @@ export function isSafeHttpUrl(rawUrl: string): boolean {
   }
 }
 
+function hasApiVersionOrOpenAiSuffix(cleanUrl: string): boolean {
+  try {
+    const pathname = new URL(cleanUrl).pathname.replace(/\/+$/, '');
+    return /\/(v\d+(?:alpha|beta)?|openai|compatible-mode|openai\/v\d+)$/i.test(pathname);
+  } catch {
+    return /\/(v\d+(?:alpha|beta)?|openai|compatible-mode)$/i.test(cleanUrl);
+  }
+}
+
 /**
- * Builds the OpenAI-compatible chat completions URL cleanly without duplicating path segments.
+ * Builds the OpenAI-compatible chat completions URL cleanly without duplicating
+ * `/v1` on versioned or `/openai` paths (e.g. Gemini `/v1beta/openai`, Zhipu `/v4`, OpenRouter `/api/v1`).
  */
 export function buildChatCompletionsUrl(baseUrl: string): string {
-  const clean = baseUrl.trim().replace(/\/+$/, '');
-  if (clean.endsWith('/chat/completions')) return clean;
-  if (clean.endsWith('/v1')) return `${clean}/chat/completions`;
+  const clean = normalizeCustomEndpointInput(baseUrl)
+    .replace(/\/+$/, '')
+    .replace(/\/models$/i, '');
+  if (!clean) return '';
+  if (/\/chat\/completions$/i.test(clean)) return clean;
+  if (hasApiVersionOrOpenAiSuffix(clean)) return `${clean}/chat/completions`;
   return `${clean}/v1/chat/completions`;
 }
+
+/**
+ * Builds the OpenAI-compatible `/models` discovery URL cleanly without duplicating `/v1`.
+ */
+export function buildModelsListUrl(baseUrl: string): string {
+  const clean = normalizeCustomEndpointInput(baseUrl)
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '');
+  if (!clean) return '';
+  if (/\/models$/i.test(clean)) return clean;
+  if (hasApiVersionOrOpenAiSuffix(clean)) return `${clean}/models`;
+  return `${clean}/v1/models`;
+}
+
+/**
+ * Builds the fallback alternate `/models` URL when a bare custom host returns 404 on `/v1/models`.
+ */
+export function buildFallbackModelsListUrl(baseUrl: string): string | null {
+  const clean = normalizeCustomEndpointInput(baseUrl)
+    .replace(/\/+$/, '')
+    .replace(/\/chat\/completions$/i, '')
+    .replace(/\/models$/i, '');
+  if (!clean) return null;
+  const primary = buildModelsListUrl(clean);
+  const direct = `${clean}/models`;
+  return direct !== primary ? direct : null;
+}
+
+/**
+ * Extracts unique, sorted model IDs from OpenAI (`{ data: [{ id }] }`),
+ * Gemini (`{ models: [{ name }] }`), Ollama (`{ models: [{ name, model }] }`),
+ * or bare array responses.
+ */
+export function extractModelIds(payload: unknown): string[] {
+  const ids = new Set<string>();
+  const add = (value: unknown) => {
+    if (typeof value !== 'string') return;
+    const cleaned = value.trim().replace(/^models\//, '');
+    if (cleaned && cleaned.length <= 160) ids.add(cleaned);
+  };
+
+  const inspectList = (list: unknown[]) => {
+    for (const item of list) {
+      if (typeof item === 'string') {
+        add(item);
+      } else if (item && typeof item === 'object') {
+        const rec = item as Record<string, unknown>;
+        add(rec.id ?? rec.model ?? rec.name);
+      }
+    }
+  };
+
+  if (Array.isArray(payload)) {
+    inspectList(payload);
+  } else if (payload && typeof payload === 'object') {
+    const rec = payload as Record<string, unknown>;
+    if (Array.isArray(rec.data)) inspectList(rec.data);
+    if (Array.isArray(rec.models)) inspectList(rec.models);
+    if (Array.isArray(rec.result)) inspectList(rec.result);
+  }
+
+  return Array.from(ids).sort((a, b) => a.localeCompare(b));
+}
+
+/**
+ * Extracts text content from OpenAI-compatible string or content-part-array responses.
+ */
+export function extractAssistantText(parsed: Record<string, unknown>): string {
+  const choices = Array.isArray(parsed.choices) ? parsed.choices : [];
+  const firstChoice = choices[0] as
+    | {
+        message?: { content?: string | Array<{ type?: string; text?: string }> };
+        text?: string;
+      }
+    | undefined;
+  const rawContent = firstChoice?.message?.content;
+  if (typeof rawContent === 'string') return rawContent;
+  if (Array.isArray(rawContent)) {
+    return rawContent
+      .map((part) => (typeof part?.text === 'string' ? part.text : ''))
+      .join('');
+  }
+  if (typeof firstChoice?.text === 'string') return firstChoice.text;
+  if (typeof parsed.response === 'string') return parsed.response;
+  return '';
+}
+
+/**
+ * Pulls a readable error message out of JSON or text upstream error bodies.
+ */
+export function extractUpstreamErrorMessage(rawBody: string, status: number): string {
+  const trimmed = rawBody.trim();
+  if (trimmed) {
+    try {
+      const json = JSON.parse(trimmed) as Record<string, unknown>;
+      const nested = json.error;
+      if (nested && typeof nested === 'object') {
+        const msg = (nested as Record<string, unknown>).message;
+        if (typeof msg === 'string' && msg.trim()) return msg.trim();
+      }
+      if (typeof nested === 'string' && nested.trim()) return nested.trim();
+      if (typeof json.message === 'string' && json.message.trim()) return json.message.trim();
+      if (typeof json.detail === 'string' && json.detail.trim()) return json.detail.trim();
+    } catch {
+      // Plain text or HTML body
+    }
+    if (/^\s*</.test(trimmed)) {
+      return `Endpoint returned HTTP ${status} (HTML page instead of API JSON — double-check your Base URL).`;
+    }
+    return trimmed.slice(0, 260);
+  }
+  return `Endpoint returned HTTP ${status}.`;
+}
+
