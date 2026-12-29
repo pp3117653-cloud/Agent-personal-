@@ -34,6 +34,13 @@ function isIpv6PrivateOrLocal(rawHost: string): boolean {
   return false;
 }
 
+export function isIpPrivateOrLocal(rawIp: string): boolean {
+  const cleaned = rawIp.trim().replace(/^\[|\]$/g, '').toLowerCase();
+  if (!cleaned) return true;
+  if (cleaned.includes(':')) return isIpv6PrivateOrLocal(cleaned);
+  return isIpv4PrivateOrLocal(cleaned);
+}
+
 /**
  * Validates a user-supplied custom model base URL for server-side relay.
  * Allows only public http/https endpoints and blocks loopback, private LAN,

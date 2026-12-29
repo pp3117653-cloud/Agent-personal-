@@ -3,10 +3,14 @@ import express from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import crypto from 'node:crypto';
+import dns from 'node:dns/promises';
+import net from 'node:net';
 import cookieParser from 'cookie-parser';
 import { GoogleGenAI } from '@google/genai';
 import {
   buildChatCompletionsUrl,
+  isIpPrivateOrLocal,
+  isSafeHttpUrl,
   validateExternalEndpointUrl,
 } from './src/utils/urlGuard';
 import { inspectUserInput } from './src/utils/safetyGuard';
@@ -16,6 +20,17 @@ import {
   parsePublicApisReadme,
   type PublicApiEntry,
 } from './src/utils/publicApisParser';
+import {
+  extractAgentPageSnapshot,
+  type AgentSearchResult,
+} from './src/utils/agentBrowser';
+import {
+  evalPipe as scultaEvalPipe,
+  exportMesh as scultaExportMesh,
+  renderPng as scultaRenderPng,
+  drawSvg as scultaDrawSvg,
+  getSpec as scultaGetSpec,
+} from 'sculta-3d';
 import { SlidingWindowRateLimiter } from './src/utils/rateLimiter';
 import {
   SESSION_COOKIE_NAME,
@@ -1177,6 +1192,426 @@ async function createServer() {
         ok: false,
         error: err instanceof Error ? err.message : 'Unable to reach public API URL.',
         durationMs: Date.now() - start,
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Agent Browser: SSRF- & DNS-Guarded Page Snapshot Fetch + Live Web Search
+  // -------------------------------------------------------------------------
+  const browserRateLimit = makeRateLimitMiddleware('Agent Browser', 30);
+
+  async function verifyPublicBrowserUrl(rawUrl: string): Promise<{
+    valid: boolean;
+    normalizedUrl?: string;
+    error?: string;
+  }> {
+    const check = validateExternalEndpointUrl(rawUrl);
+    if (!check.valid || !check.normalizedUrl) {
+      const msg = check.error || '';
+      return {
+        valid: false,
+        error: /local or private/i.test(msg)
+          ? 'Local or private network addresses cannot be opened in the Agent Browser.'
+          : msg || 'Only public http:// and https:// websites can be opened.',
+      };
+    }
+    try {
+      const parsed = new URL(check.normalizedUrl);
+      const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+      if (net.isIP(hostname) !== 0) {
+        if (isIpPrivateOrLocal(hostname)) {
+          return { valid: false, error: 'Local or private network addresses are blocked.' };
+        }
+        return check;
+      }
+      const resolved = await dns.lookup(hostname, { all: true });
+      if (!resolved.length) {
+        return { valid: false, error: `Could not resolve hostname "${hostname}".` };
+      }
+      if (resolved.some((entry) => isIpPrivateOrLocal(entry.address))) {
+        return {
+          valid: false,
+          error: 'This domain resolves to a private or local address and was blocked for safety.',
+        };
+      }
+      return check;
+    } catch {
+      return { valid: false, error: 'Could not reach or resolve this website hostname.' };
+    }
+  }
+
+  app.post('/api/browser/fetch', browserRateLimit, async (req, res) => {
+    const rawUrl = typeof req.body?.url === 'string' ? req.body.url.trim() : '';
+    const initialCheck = await verifyPublicBrowserUrl(rawUrl);
+    if (!initialCheck.valid || !initialCheck.normalizedUrl) {
+      res.status(400).json({ ok: false, error: initialCheck.error || 'Invalid website URL.' });
+      return;
+    }
+
+    const start = Date.now();
+    const MAX_BYTES = 512 * 1024;
+    let currentUrl = initialCheck.normalizedUrl;
+
+    try {
+      let upstream: Response | null = null;
+      for (let hop = 0; hop < 4; hop++) {
+        upstream = await fetch(currentUrl, {
+          method: 'GET',
+          redirect: 'manual',
+          headers: {
+            Accept:
+              'text/html, application/xhtml+xml, application/json;q=0.9, text/plain;q=0.9, application/xml;q=0.8, */*;q=0.5',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'User-Agent':
+              'Mozilla/5.0 (compatible; AtelierAgentBrowser/1.0; +https://example.invalid/agent-browser)',
+          },
+          signal: AbortSignal.timeout(10_000),
+        });
+        const location = upstream.headers.get('location');
+        if (upstream.status >= 300 && upstream.status < 400 && location) {
+          let nextResolved: string;
+          try {
+            nextResolved = new URL(location, currentUrl).toString();
+          } catch {
+            res.status(400).json({ ok: false, error: 'Website returned an invalid redirect URL.' });
+            return;
+          }
+          const hopCheck = await verifyPublicBrowserUrl(nextResolved);
+          if (!hopCheck.valid || !hopCheck.normalizedUrl) {
+            res.status(400).json({
+              ok: false,
+              error: 'Redirect target was blocked because it is not a safe public website.',
+            });
+            return;
+          }
+          currentUrl = hopCheck.normalizedUrl;
+          continue;
+        }
+        break;
+      }
+
+      if (!upstream) {
+        res.status(502).json({ ok: false, error: 'No response received from website.' });
+        return;
+      }
+
+      const contentType = upstream.headers.get('content-type') || 'text/html';
+      const isTextLike =
+        /^(text\/|application\/(json|xml|xhtml\+xml|rss\+xml|atom\+xml|javascript|x-www-form-urlencoded))/i.test(
+          contentType.trim()
+        ) || !contentType;
+      if (!isTextLike) {
+        res.status(415).json({
+          ok: false,
+          error: `This URL returned binary content (${contentType.split(';')[0]}), which cannot be read as a web page.`,
+        });
+        return;
+      }
+
+      const reader = upstream.body?.getReader();
+      let received = 0;
+      let truncated = false;
+      const chunks: Uint8Array[] = [];
+      if (reader) {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (received + value.byteLength > MAX_BYTES) {
+            chunks.push(value.subarray(0, MAX_BYTES - received));
+            truncated = true;
+            await reader.cancel().catch(() => {});
+            break;
+          }
+          chunks.push(value);
+          received += value.byteLength;
+        }
+      }
+
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      const snapshot = extractAgentPageSnapshot({
+        url: initialCheck.normalizedUrl,
+        finalUrl: currentUrl,
+        status: upstream.status,
+        contentType,
+        rawBody,
+        rawBytes: received,
+        fetchTimeMs: Date.now() - start,
+        truncated,
+      });
+
+      res.json({
+        ok: true,
+        snapshot,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Could not load website: ${err.message}`
+            : 'Unable to reach that website right now.',
+      });
+    }
+  });
+
+  app.post('/api/browser/search', browserRateLimit, async (req, res) => {
+    const query = typeof req.body?.query === 'string' ? req.body.query.trim() : '';
+    if (!query) {
+      res.status(400).json({ ok: false, error: 'Enter a search query.' });
+      return;
+    }
+    if (query.length > 300) {
+      res.status(400).json({ ok: false, error: 'Search query is too long (max 300 characters).' });
+      return;
+    }
+
+    const start = Date.now();
+    // Primary: live grounded web search via built-in engine (real URL citations only).
+    if (process.env.GEMINI_API_KEY) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const timeoutPromise = new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error('Search timed out')), 6_000);
+        });
+        const interaction = await Promise.race([
+          ai.interactions.create({
+            model: 'gemini-helium',
+            input: `Search the web for: "${query}". Provide a concise 2-sentence overview highlighting key facts, and cite the most authoritative sources.`,
+            system_instruction:
+              'You are a web search engine for an AI agent browser. Be concise, accurate, and grounded strictly in search results.',
+            tools: [{ type: 'google_search' as const }],
+            store: false,
+          }),
+          timeoutPromise,
+        ]);
+        if (timer) clearTimeout(timer);
+
+        const overview = (interaction.output_text ?? '').trim();
+        const results: AgentSearchResult[] = [];
+        const seen = new Set<string>();
+        for (const step of interaction.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'text') {
+                for (const ann of block.annotations ?? []) {
+                  if (
+                    ann.type === 'url_citation' &&
+                    ann.url &&
+                    isSafeHttpUrl(ann.url) &&
+                    !seen.has(ann.url)
+                  ) {
+                    seen.add(ann.url);
+                    let sourceHost = ann.url;
+                    try {
+                      sourceHost = new URL(ann.url).hostname.replace(/^www\./, '');
+                    } catch {
+                      // keep raw
+                    }
+                    results.push({
+                      title: (ann.title || sourceHost).slice(0, 140),
+                      url: ann.url,
+                      snippet: overview ? overview.slice(0, 180) : `Source from ${sourceHost}`,
+                      source: sourceHost,
+                    });
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (results.length > 0) {
+          res.json({
+            ok: true,
+            provider: 'live-web',
+            query,
+            overview,
+            durationMs: Date.now() - start,
+            results: results.slice(0, 10),
+          });
+          return;
+        }
+      } catch {
+        if (timer) clearTimeout(timer);
+        // Fall through cleanly to live Wikipedia OpenSearch fallback below.
+      }
+    }
+
+    // Fallback: live public Wikipedia OpenSearch API (keyless, fast, HTTPS).
+    try {
+      const wikiUrl = `https://en.wikipedia.org/w/api.php?action=opensearch&search=${encodeURIComponent(query)}&limit=8&namespace=0&format=json`;
+      const upstream = await fetch(wikiUrl, {
+        headers: { 'User-Agent': 'AtelierAgentBrowser/1.0' },
+        signal: AbortSignal.timeout(8_000),
+      });
+      if (!upstream.ok) {
+        res.status(502).json({ ok: false, error: 'Live web search is temporarily unavailable.' });
+        return;
+      }
+      const data = (await upstream.json()) as [string, string[], string[], string[]];
+      const titles = Array.isArray(data?.[1]) ? data[1] : [];
+      const descs = Array.isArray(data?.[2]) ? data[2] : [];
+      const urls = Array.isArray(data?.[3]) ? data[3] : [];
+      const results: AgentSearchResult[] = [];
+      for (let i = 0; i < titles.length; i++) {
+        const u = urls[i];
+        if (typeof u === 'string' && isSafeHttpUrl(u)) {
+          results.push({
+            title: titles[i],
+            url: u,
+            snippet: descs[i] || `Wikipedia article for ${titles[i]}`,
+            source: 'en.wikipedia.org',
+          });
+        }
+      }
+      res.json({
+        ok: true,
+        provider: 'wikipedia',
+        query,
+        overview:
+          results.length > 0
+            ? `Found ${results.length} live Wikipedia results for "${query}". Click any result to open it in Agent Browser.`
+            : `No direct Wikipedia matches found for "${query}". Try a website URL or broader keywords.`,
+        durationMs: Date.now() - start,
+        results,
+      });
+    } catch (err) {
+      res.status(502).json({
+        ok: false,
+        error:
+          err instanceof Error
+            ? `Web search failed: ${err.message}`
+            : 'Web search failed right now.',
+      });
+    }
+  });
+
+  // -------------------------------------------------------------------------
+  // Sculta 3D (Pure-Rust WASM CAD & Polyhedral Modeling Engine for AI Agents)
+  // -------------------------------------------------------------------------
+  const scultaRateLimit = makeRateLimitMiddleware('Sculta 3D engine', 30);
+  const SCULTA_MIME_MAP = {
+    glb: 'model/gltf-binary',
+    step: 'application/step',
+    '3mf': 'model/3mf',
+    stl: 'model/stl',
+    obj: 'text/plain; charset=utf-8',
+    svg: 'image/svg+xml; charset=utf-8',
+    png: 'image/png',
+  } as const;
+  type ScultaFormatKey = keyof typeof SCULTA_MIME_MAP;
+  const SCULTA_ALLOWED_VIEWS = new Set(['quad', 'front', 'back', 'right', 'left', 'top', 'iso']);
+  const SCULTA_ALLOWED_MODES = new Set(['shaded', 'section', 'wire', 'scale']);
+
+  let cachedScultaSpec: string | null = null;
+  app.get('/api/sculta/spec', async (_req, res) => {
+    try {
+      if (!cachedScultaSpec) {
+        cachedScultaSpec = await scultaGetSpec();
+      }
+      res.json({ ok: true, spec: cachedScultaSpec, engine: 'sculta-3d (Rust WASM)' });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Could not load Sculta specification.',
+      });
+    }
+  });
+
+  app.post('/api/sculta/eval', scultaRateLimit, async (req, res) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    if (!code.trim()) {
+      res.status(400).json({ ok: false, error: 'Sculta-Pipe code is required.' });
+      return;
+    }
+    if (code.length > 40_000) {
+      res.status(400).json({ ok: false, error: 'Script is too large (max 40,000 characters).' });
+      return;
+    }
+    const strict = req.body?.strict !== false;
+    const scene = Boolean(req.body?.scene);
+    const rawView = typeof req.body?.view === 'string' ? req.body.view : 'quad';
+    const view = SCULTA_ALLOWED_VIEWS.has(rawView) ? rawView : 'quad';
+    const rawMode = typeof req.body?.mode === 'string' ? req.body.mode : 'shaded';
+    const mode = SCULTA_ALLOWED_MODES.has(rawMode) ? rawMode : 'shaded';
+    const rawSize = Number(req.body?.size);
+    const size = Number.isFinite(rawSize) ? Math.min(768, Math.max(256, Math.round(rawSize))) : 512;
+
+    try {
+      const obs = await scultaEvalPipe(code, { strict });
+      const [pngBytes, svgString] = await Promise.all([
+        scultaRenderPng(code, size, { strict, view, mode, scene }),
+        scultaDrawSvg(code, { strict, scene }),
+      ]);
+      const pngDataUrl = `data:image/png;base64,${Buffer.from(pngBytes).toString('base64')}`;
+      const svgDataUrl = `data:image/svg+xml;base64,${Buffer.from(svgString, 'utf8').toString('base64')}`;
+
+      res.json({
+        ok: true,
+        observation: obs,
+        view,
+        mode,
+        pngDataUrl,
+        svgDataUrl,
+        svgSizeBytes: Buffer.byteLength(svgString, 'utf8'),
+        pngSizeBytes: pngBytes.byteLength,
+      });
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Sculta evaluation failed.',
+      });
+    }
+  });
+
+  app.post('/api/sculta/export', scultaRateLimit, async (req, res) => {
+    const code = typeof req.body?.code === 'string' ? req.body.code : '';
+    const rawFormat = typeof req.body?.format === 'string' ? req.body.format.toLowerCase() : 'glb';
+    const format = (rawFormat === 'stp' ? 'step' : rawFormat) as ScultaFormatKey;
+    if (!(format in SCULTA_MIME_MAP)) {
+      res.status(400).json({
+        ok: false,
+        error: 'Unsupported format. Choose glb, step, 3mf, stl, obj, svg, or png.',
+      });
+      return;
+    }
+    if (!code.trim() || code.length > 40_000) {
+      res.status(400).json({ ok: false, error: 'Provide a valid Sculta-Pipe script (1–40,000 chars).' });
+      return;
+    }
+    const strict = req.body?.strict !== false;
+    const scene = Boolean(req.body?.scene);
+    const rawFilename =
+      typeof req.body?.filename === 'string'
+        ? req.body.filename.toLowerCase().replace(/[^a-z0-9-_]/g, '').slice(0, 48)
+        : 'sculta-model';
+    const filename = `${rawFilename || 'sculta-model'}.${format}`;
+
+    try {
+      const mime = SCULTA_MIME_MAP[format];
+      if (format === 'svg') {
+        const svg = await scultaDrawSvg(code, { strict, scene });
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(svg);
+        return;
+      }
+      if (format === 'png') {
+        const png = await scultaRenderPng(code, 768, { strict, view: 'quad', scene });
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+        res.send(Buffer.from(png));
+        return;
+      }
+      const bytes = await scultaExportMesh(code, format, { strict, scene });
+      res.setHeader('Content-Type', mime);
+      res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      res.send(Buffer.from(bytes));
+    } catch (err) {
+      res.status(400).json({
+        ok: false,
+        error: err instanceof Error ? err.message : `Failed to export ${format.toUpperCase()}.`,
       });
     }
   });

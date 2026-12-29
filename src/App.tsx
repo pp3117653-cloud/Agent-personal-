@@ -40,6 +40,8 @@ import {
   Layers,
   TerminalSquare,
   Sparkles,
+  Globe,
+  Box,
 } from 'lucide-react';
 import type {
   AgentIdentityProfile,
@@ -72,6 +74,8 @@ import { ExtensionsHubView } from './components/ExtensionsHubView';
 import { DirectQrModal } from './components/DirectQrModal';
 import { SwarmStudioView } from './components/SwarmStudioView';
 import { SandboxStudioView } from './components/SandboxStudioView';
+import { AgentBrowserView } from './components/AgentBrowserView';
+import { ScultaStudioView } from './components/ScultaStudioView';
 import { ToolActionCard } from './components/ToolActionCard';
 import {
   buildPairedAppsPromptSection,
@@ -128,7 +132,7 @@ import {
   inspectUserInput,
 } from './utils/safetyGuard';
 
-type NavView = 'workspace' | 'swarm' | 'sandbox' | 'design' | 'extensions' | 'library' | 'capabilities' | 'memory' | 'system';
+type NavView = 'workspace' | 'browser' | 'sculta' | 'swarm' | 'sandbox' | 'design' | 'extensions' | 'library' | 'capabilities' | 'memory' | 'system';
 
 const STORAGE_TASKS_KEY = 'atelier_agent_tasks_v1';
 const STORAGE_MODEL_KEY = 'atelier_agent_model_cfg_v1';
@@ -672,7 +676,7 @@ export default function App() {
     async (systemInstruction: string, userPrompt: string, signal?: AbortSignal): Promise<string> => {
       if (modelConfig.mode === 'custom-direct') {
         if (!modelConfig.baseUrl.trim() || !modelConfig.modelName.trim()) {
-          throw new Error('Configure your local model URL and model name in Connect Model first.');
+          throw new Error('Configure your Base URL and Model ID in Connect Model first.');
         }
         const url = buildChatCompletionsUrl(modelConfig.baseUrl);
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1525,7 +1529,7 @@ export default function App() {
 
       if (modelConfig.mode === 'custom-direct') {
         if (!modelConfig.baseUrl.trim() || !modelConfig.modelName.trim()) {
-          throw new Error('Please configure your local model URL and model name in Model Connector.');
+          throw new Error('Please configure your Base URL and Model ID in Connect Model.');
         }
         const url = buildChatCompletionsUrl(modelConfig.baseUrl);
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -1799,16 +1803,19 @@ export default function App() {
 
       {/* Left Sidebar Navigation */}
       <aside
-        className={`fixed lg:static inset-y-0 left-0 z-40 w-[260px] shrink-0 flex flex-col bg-zinc-100/90 dark:bg-zinc-950 border-r border-zinc-200 dark:border-zinc-800/80 transition-transform duration-200 ${
+        className={`fixed lg:static inset-y-0 left-0 z-40 w-[264px] shrink-0 flex flex-col bg-white/95 dark:bg-[#0D1016] border-r border-zinc-200/80 dark:border-zinc-800/80 transition-transform duration-200 ${
           mobileSidebarOpen ? 'translate-x-0' : '-translate-x-full lg:translate-x-0'
         }`}
       >
-        <div className="flex items-center justify-between px-4 h-14 border-b border-zinc-200/80 dark:border-zinc-800/80 shrink-0">
+        <div className="flex items-center justify-between px-4 h-14 border-b border-zinc-200/70 dark:border-zinc-800/70 shrink-0">
           <button
             type="button"
             onClick={handleNewTask}
-            className="text-base font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap"
+            className="inline-flex items-center gap-2.5 text-[15px] font-display font-bold tracking-tight text-zinc-900 dark:text-zinc-50 whitespace-nowrap"
           >
+            <span className="w-7 h-7 rounded-lg bg-zinc-900 dark:bg-zinc-100 text-white dark:text-zinc-900 inline-flex items-center justify-center shadow-xs">
+              <Sparkles className="w-3.5 h-3.5" />
+            </span>
             Atelier Agent
           </button>
           <button
@@ -1825,7 +1832,7 @@ export default function App() {
           <button
             type="button"
             onClick={handleNewTask}
-            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2 text-xs font-semibold text-white bg-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 rounded-lg hover:bg-zinc-800 dark:hover:bg-white transition-colors"
+            className="w-full inline-flex items-center justify-center gap-2 px-3 py-2.5 text-xs font-semibold text-white bg-zinc-900 dark:bg-zinc-100 dark:text-zinc-900 rounded-xl shadow-xs hover:bg-zinc-800 dark:hover:bg-white transition-all"
           >
             <Plus className="w-3.5 h-3.5" />
             New Task
@@ -1835,6 +1842,8 @@ export default function App() {
             {(
               [
                 { id: 'workspace' as const, label: 'Workspace', icon: MessageSquare },
+                { id: 'browser' as const, label: 'Agent Browser', icon: Globe },
+                { id: 'sculta' as const, label: 'Sculta 3D', icon: Box },
                 { id: 'swarm' as const, label: 'Agent Swarm', icon: Layers, count: 100 },
                 { id: 'sandbox' as const, label: 'Code Sandbox', icon: TerminalSquare },
                 { id: 'design' as const, label: 'Design Studio', icon: Palette },
@@ -1873,14 +1882,14 @@ export default function App() {
                     setView(item.id);
                     setMobileSidebarOpen(false);
                   }}
-                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium rounded-md transition-colors ${
+                  className={`w-full flex items-center justify-between gap-2 px-2.5 py-2 text-xs font-medium rounded-lg transition-all ${
                     active
-                      ? 'bg-zinc-200/80 dark:bg-zinc-800 text-zinc-900 dark:text-zinc-100'
-                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-200/50 dark:hover:bg-zinc-900'
+                      ? 'bg-zinc-100 dark:bg-zinc-800/90 text-zinc-900 dark:text-zinc-50 shadow-2xs ring-1 ring-zinc-200/80 dark:ring-zinc-700/70'
+                      : 'text-zinc-600 dark:text-zinc-400 hover:bg-zinc-100/70 dark:hover:bg-zinc-900 hover:text-zinc-900 dark:hover:text-zinc-200'
                   }`}
                 >
-                  <span className="inline-flex items-center gap-2 whitespace-nowrap truncate">
-                    <Icon className="w-3.5 h-3.5 shrink-0" />
+                  <span className="inline-flex items-center gap-2.5 whitespace-nowrap truncate">
+                    <Icon className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-blue-600 dark:text-blue-400' : ''}`} />
                     <span className="truncate">{item.label}</span>
                   </span>
                   {'count' in item && item.count !== undefined && (
@@ -1938,19 +1947,22 @@ export default function App() {
         </div>
 
         {/* Model Connector Trigger */}
-        <div className="p-3 border-t border-zinc-200/80 dark:border-zinc-800/80 shrink-0">
+        <div className="p-3 border-t border-zinc-200/70 dark:border-zinc-800/70 shrink-0">
           <button
             type="button"
             onClick={() => setConnectorOpen(true)}
-            className="w-full flex items-center justify-between gap-2 px-3 py-2 text-left rounded-lg bg-white dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 transition-colors"
+            className="w-full flex items-center justify-between gap-2 px-3 py-2.5 text-left rounded-xl bg-zinc-50 dark:bg-zinc-900/80 border border-zinc-200/90 dark:border-zinc-800 hover:border-zinc-300 dark:hover:border-zinc-700 hover:shadow-2xs transition-all"
           >
             <div className="min-w-0">
-              <div className="text-[11px] text-zinc-500 dark:text-zinc-400">Active model</div>
-              <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate">
+              <div className="flex items-center gap-1.5 text-[10px] uppercase tracking-wider font-semibold text-zinc-500 dark:text-zinc-400">
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500 shrink-0" />
+                Active model
+              </div>
+              <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100 truncate mt-0.5">
                 {engineLabel}
               </div>
             </div>
-            <Settings2 className="w-4 h-4 text-zinc-500 shrink-0" />
+            <Settings2 className="w-4 h-4 text-zinc-400 shrink-0" />
           </button>
         </div>
       </aside>
@@ -1958,7 +1970,7 @@ export default function App() {
       {/* Main Content Area */}
       <div className="flex-1 min-w-0 flex flex-col">
         {/* Top Bar */}
-        <header className="h-14 px-4 sm:px-6 border-b border-zinc-200 dark:border-zinc-800/80 bg-white dark:bg-zinc-950 flex items-center justify-between gap-4 shrink-0">
+        <header className="h-14 px-4 sm:px-6 border-b border-zinc-200/80 dark:border-zinc-800/70 bg-white/85 dark:bg-[#0B0D12]/85 backdrop-blur-md flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-3 min-w-0">
             <button
               type="button"
@@ -1969,10 +1981,14 @@ export default function App() {
               <PanelLeft className="w-4 h-4" />
             </button>
             <div className="text-sm font-semibold text-zinc-900 dark:text-zinc-100 truncate">
-              {view === 'swarm'
-                ? 'Agent Swarm Studio (1–100 Agents)'
-                : view === 'sandbox'
-                  ? 'Code Sandbox Studio'
+              {view === 'browser'
+                ? 'Agent Browser — AI Web Studio'
+                : view === 'sculta'
+                  ? 'Sculta 3D Studio (Rust WASM CAD)'
+                  : view === 'swarm'
+                    ? 'Agent Swarm Studio (1–100 Agents)'
+                  : view === 'sandbox'
+                    ? 'Code Sandbox Studio'
                   : view === 'design'
                   ? 'Design Studio'
                   : view === 'extensions'
@@ -2014,7 +2030,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => setConnectorOpen(true)}
-              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-zinc-800 dark:text-zinc-200 border border-zinc-200 dark:border-zinc-700 rounded-md hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-zinc-900 dark:text-zinc-100 bg-zinc-50 dark:bg-zinc-900 border border-zinc-200 dark:border-zinc-700 rounded-lg hover:bg-zinc-100 dark:hover:bg-zinc-800 transition-colors shadow-2xs whitespace-nowrap shrink-0"
             >
               Connect Model
             </button>
@@ -2023,7 +2039,19 @@ export default function App() {
 
         {/* Body */}
         <main className="flex-1 min-h-0 overflow-hidden">
-          {view === 'swarm' ? (
+          {view === 'browser' ? (
+            <AgentBrowserView
+              activeModelLabel={engineLabel}
+              onRunModelPrompt={runModelPrompt}
+              onSendToWorkspace={handleSendSynthesisToWorkspace}
+            />
+          ) : view === 'sculta' ? (
+            <ScultaStudioView
+              activeModelLabel={engineLabel}
+              onRunModelPrompt={runModelPrompt}
+              onSendToWorkspace={handleSendSynthesisToWorkspace}
+            />
+          ) : view === 'swarm' ? (
             <SwarmStudioView
               activeModelLabel={engineLabel}
               onRunModelPrompt={runModelPrompt}
@@ -2756,7 +2784,7 @@ export default function App() {
                       e.preventDefault();
                       void runAgent();
                     }}
-                    className="flex flex-col gap-2 rounded-xl border border-zinc-300 dark:border-zinc-700 bg-zinc-50 dark:bg-zinc-900 p-2.5 focus-within:ring-2 focus-within:ring-blue-500 focus-within:border-blue-500"
+                    className="flex flex-col gap-2 rounded-2xl border border-zinc-200/90 dark:border-zinc-700/80 bg-white dark:bg-[#11141B] p-3 shadow-sm focus-within:ring-2 focus-within:ring-blue-500/30 focus-within:border-blue-500 transition-shadow"
                   >
                     <textarea
                       rows={2}
