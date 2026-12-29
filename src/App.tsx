@@ -255,9 +255,9 @@ const DEFAULT_MEMORY_NOTES: MemoryNote[] = [
 ];
 
 const DEFAULT_MODEL_CONFIG: ModelConfig = {
-  mode: 'built-in',
-  baseUrl: '',
-  modelName: '',
+  mode: 'custom-relay',
+  baseUrl: 'https://11436-agriae5vfl7vz2t7q4ybc3ryni.instabox.tech/v1',
+  modelName: 'ministral-3-3b-instruct-2512-heretic',
   systemPromptOverride: '',
   enableWebSearch: true,
   autoRenderMedia: true,
@@ -1165,7 +1165,9 @@ export default function App() {
         const url = buildChatCompletionsUrl(modelConfig.baseUrl);
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (memoryAuthToken.trim()) headers.Authorization = `Bearer ${memoryAuthToken.trim()}`;
-        const upstream = await fetch(url, {
+        let upstream: Response;
+        try {
+          upstream = await fetch(url, {
           method: 'POST',
           headers,
           signal,
@@ -1178,6 +1180,9 @@ export default function App() {
             temperature: 0.35,
           }),
         });
+        } catch {
+          throw new Error('Could not reach the model endpoint — check Base URL, CORS, and that the endpoint is public HTTPS (a network/CORS failure, not a bad key).');
+        }
         if (!upstream.ok) {
           const errText = await upstream.text();
           throw new Error(`Local model error: ${extractUpstreamErrorMessage(errText, upstream.status)}`);
@@ -1216,7 +1221,9 @@ export default function App() {
           );
         }
         const url = buildChatCompletionsUrl(modelConfig.baseUrl);
-        const directRes = await fetch(url, {
+        let directRes: Response;
+        try {
+          directRes = await fetch(url, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', ...headers },
           signal,
@@ -1229,6 +1236,9 @@ export default function App() {
             temperature: 0.35,
           }),
         });
+        } catch {
+          throw new Error('Could not reach the model endpoint — check Base URL, CORS, and that the endpoint is public HTTPS (a network/CORS failure, not a bad key).');
+        }
         if (!directRes.ok) {
           const errText = await directRes.text();
           throw new Error(`Provider error: ${extractUpstreamErrorMessage(errText, directRes.status)}`);
@@ -2241,7 +2251,9 @@ export default function App() {
                 : { role: m.role, content: m.content }
             ),
           ];
-          const upstream = await fetch(url, {
+          let upstream: Response;
+          try {
+            upstream = await fetch(url, {
             method: 'POST',
             headers,
             signal: controller.signal,
@@ -2251,6 +2263,9 @@ export default function App() {
               temperature: 0.4,
             }),
           });
+          } catch {
+            throw new Error('Could not reach the model endpoint — check Base URL, CORS, and that the endpoint is public HTTPS (a network/CORS failure, not a bad key).');
+          }
           if (!upstream.ok) {
             const errText = await upstream.text();
             throw new Error(`Local model error: ${extractUpstreamErrorMessage(errText, upstream.status)}`);
@@ -2308,7 +2323,9 @@ export default function App() {
                 : { role: m.role, content: m.content }
             ),
           ];
-          const directRes = await fetch(url, {
+          let directRes: Response;
+          try {
+            directRes = await fetch(url, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', ...headers },
             signal: controller.signal,
@@ -2318,6 +2335,9 @@ export default function App() {
               temperature: 0.4,
             }),
           });
+          } catch {
+            throw new Error('Could not reach the model endpoint — check Base URL, CORS, and that the endpoint is public HTTPS (a network/CORS failure, not a bad key).');
+          }
           if (!directRes.ok) {
             const errText = await directRes.text();
             throw new Error(`Provider error: ${extractUpstreamErrorMessage(errText, directRes.status)}`);

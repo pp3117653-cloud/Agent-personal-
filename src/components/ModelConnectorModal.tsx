@@ -43,6 +43,12 @@ interface ModelConnectorModalProps {
 
 const HOSTED_PRESETS = [
   {
+    id: 'personal-vm',
+    label: 'Personal VM (Ministral Heretic)',
+    baseUrl: 'https://11436-agriae5vfl7vz2t7q4ybc3ryni.instabox.tech/v1',
+    modelName: 'ministral-3-3b-instruct-2512-heretic',
+  },
+  {
     id: 'gemini',
     label: 'Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta/openai',

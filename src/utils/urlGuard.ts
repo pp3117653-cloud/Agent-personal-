@@ -249,6 +249,9 @@ export function extractAssistantText(parsed: Record<string, unknown>): string {
 /**
  * Pulls a readable error message out of JSON or text upstream error bodies.
  */
+export const NETWORK_UNREACHABLE_MESSAGE =
+  'Could not reach the model endpoint — check Base URL, CORS, and that the endpoint is public HTTPS (a network/CORS failure, not a bad key).';
+
 export function extractUpstreamErrorMessage(rawBody: string, status: number): string {
   const trimmed = rawBody.trim();
   if (trimmed) {
@@ -268,7 +271,11 @@ export function extractUpstreamErrorMessage(rawBody: string, status: number): st
     if (/^\s*</.test(trimmed)) {
       return `Endpoint returned HTTP ${status} (HTML page instead of API JSON — double-check your Base URL).`;
     }
-    return trimmed.slice(0, 260);
+    const body = trimmed.slice(0, 260);
+    if (status === 401 || status === 403) return `${body} (HTTP ${status} — check your API key in Connect Model).`;
+    if (status === 404) return `${body} (HTTP 404 — check Base URL and Model ID).`;
+    if (status >= 500) return `${body} (HTTP ${status} — the model server had an error; try again).`;
+    return body;
   }
   return `Endpoint returned HTTP ${status}.`;
 }
